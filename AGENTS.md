@@ -19,7 +19,7 @@ Browser 3D DIY crunchy-shell squishy. TypeScript + Vite + three.js (WebGL2) + cu
 - Tuning constants that tests calibrate against: `FINGER_FORCE.k` (3.3), `SQUEEZE_FORCE.k` (5), `SHELL_STRAIN_CALIBRATION` (3), `SHELL_SM.rings` (2), `CREEP_ONSET/RAMP`, material table. Change them only with the physics tests running, and update PHYSICS.md.
 - Do not report numbers you did not measure. FPS/perf figures must name the browser, GPU renderer string (`__crackle.gl()`) and whether the window was visible.
 - Assets: only CC0 / own work. New audio needs an entry in `public/audio/LICENSES.md`.
-- Never deploy or publish anywhere without the owner's say-so.
+- Never deploy or publish anywhere without the owner's say-so. The owner approved the public repo github.com/vinsliu626/Crackle3D and its GitHub Pages site; every push to `main` redeploys (`.github/workflows/deploy.yml`), so push only what is ready to go live.
 
 ## Commands
 
