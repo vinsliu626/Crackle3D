@@ -1,0 +1,68 @@
+# 脆脆工坊 3D · Crackle
+
+浏览器里的 3D DIY 脆皮捏捏（crunchy shell squishy）。打开网页就能玩，不用安装。
+
+- **真软体**：低密度四面体物理网格（约 600–900 节点）用 XPBD 求解；局部凹陷、鼓起、压力传导、慢回弹、塑性、体积保持都来自求解器，高密度视觉网格（6k–12k 顶点）由它驱动。没有整体缩放、预制动画或贴图位移。
+- **真脆壳**：壳是预先切好的不规则瓦片网络，哪条边界断开由实时测得的应力决定；裂纹从受力点开始、沿应力集中扩展，碎片变成刚体掉落、翻滚、弹跳，也会粘回黏稠的填充物上。
+- **物理驱动的 ASMR**：12 种物理事件（接触、摩擦、压缩、拉伸、裂纹起始/扩展、碎裂、剥落、碎片撞击、黏连脱离、气泡破裂、回弹）决定每个声音的音量、音高、声像和音色；真实 CC0 录音颗粒与合成层叠加。
+- **DIY 工作台**：选模具 → 调填充 → 加装饰 → 脱模 → 裹脆壳 → 完成。28 个模具都走同一条几何/物理管线，每个滑块都改变物理参数和声音。
+- **收藏**：IndexedDB 自动保存、复制、删除、JSON 导入导出、分享链接；PWA 可离线。
+
+## 运行
+
+需要 Node 20+（开发时用的是 Node 24.11）。
+
+```powershell
+npm install
+npm run dev        # http://127.0.0.1:5183
+npm run build      # 类型检查 + 生产构建到 dist/
+npm run preview    # http://127.0.0.1:4183 预览构建结果
+```
+
+`dist/` 是纯静态文件（相对路径 `base: './'`），可以放到任何静态托管的任意子路径。项目不包含任何部署脚本，也没有对外发布。
+
+## 测试
+
+```powershell
+npm test           # Vitest：软体/脆壳/碎片物理、音频导演、默认画质、几何管线、28 个模具（约 1 分钟）
+npm run e2e        # Playwright：构建后在本机 Chrome 里跑真实输入、截图和性能采样
+```
+
+e2e 默认使用本机已安装的 Google Chrome（`PW_CHANNEL=msedge` 改用 Edge；`PW_CHANNEL=` 留空则用 Playwright 自带 Chromium，需要先 `npx playwright install chromium`）。截图和测量数据写到 `e2e/results/`，汇总见 [TEST_REPORT.md](TEST_REPORT.md)。
+
+## 操作
+
+| 桌面 | 手机 |
+|---|---|
+| 左键按住：按压，按得越久越深 | 单指按住：按压 |
+| 按住拖动：揉搓 | 单指拖动：揉搓 |
+| 右键拖动 / 拖动空白处：旋转视角 | 双指同向移动：旋转视角 |
+| 滚轮：缩放 | 双指张合（未接触捏捏时）：缩放 |
+| 空格 / 「两侧挤压」：双侧挤压 | 双指捏合：双侧挤压 |
+| Shift 拖动 / 「拉扯」：捏住拉扯 | 双指在捏捏上张开：拉伸 |
+
+## 目录
+
+```
+src/geometry   SDF 模具 → 四面体网格、视觉表面、壳瓦片、嵌入权重（在 Web Worker 里构建）
+src/physics    XPBD 软体、脆壳断裂、碎片刚体、工具（手指/挤压/捏取）、事件总线、材质
+src/audio      导演（事件→声音计划，纯逻辑，有单测）与 Web Audio 引擎
+src/render     three.js 舞台、灯光、SSS 近似、捏捏视图、花纹
+src/game       固定步长循环、输入、配方、DIY 流程、资源加载
+src/store      IndexedDB 存档、导入导出、分享链接
+src/ui         各个页面与 HUD
+tests          Vitest 单元/物理测试
+e2e            Playwright 端到端测试与 results/
+public         音频素材（CC0，见 public/audio/LICENSES.md）、图标、manifest、service worker
+```
+
+## 文档
+
+[PHYSICS.md](PHYSICS.md) · [AUDIO.md](AUDIO.md) · [ART_DIRECTION.md](ART_DIRECTION.md) · [PERFORMANCE.md](PERFORMANCE.md) · [TEST_REPORT.md](TEST_REPORT.md) · [PROGRESS.md](PROGRESS.md) · [AGENTS.md](AGENTS.md)
+
+## 素材许可
+
+- 代码：本项目原创。
+- 音频：两段 Freesound 录音，均为 CC0 1.0，详见 [public/audio/LICENSES.md](public/audio/LICENSES.md)。其余声音全部在浏览器里实时合成。
+- 3D 模型、纹理：全部由代码生成（SDF 模具、程序化花纹），没有第三方模型或贴图。
+- 依赖：three（MIT）、vite（MIT）、vitest（MIT）、@playwright/test（Apache-2.0）、typescript（Apache-2.0）。

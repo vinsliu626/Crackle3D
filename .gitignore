@@ -1,0 +1,8 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+.vite/
+*.log
+captures/tmp/
+e2e/.out/

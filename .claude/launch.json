@@ -1,0 +1,7 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "crackle-dev", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev"], "port": 5183 },
+    { "name": "crackle-preview", "runtimeExecutable": "npm", "runtimeArgs": ["run", "preview"], "port": 4183 }
+  ]
+}

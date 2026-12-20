@@ -1,0 +1,811 @@
+{
+  "home": {
+    "cracksAfterHold": 513,
+    "events": {
+      "Contact": 1,
+      "Friction": 175,
+      "Compression": 10,
+      "Stretch": 0,
+      "CrackStart": 80,
+      "CrackPropagation": 433,
+      "ShellBreak": 10,
+      "ShellPeel": 10,
+      "FragmentImpact": 97,
+      "StickyRelease": 0,
+      "BubblePop": 4,
+      "Rebound": 0
+    },
+    "audio": {
+      "played": 363,
+      "active": 23,
+      "peakActive": 46,
+      "grains": 244,
+      "synth": 679,
+      "state": "running",
+      "planned": 376,
+      "coalesced": 39,
+      "dropped": 112,
+      "ctx": "running"
+    },
+    "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  "play": {
+    "pressCurve": [
+      {
+        "t": 0,
+        "cracks": 2,
+        "mode": "press"
+      },
+      {
+        "t": 500,
+        "cracks": 76,
+        "mode": "press"
+      },
+      {
+        "t": 1000,
+        "cracks": 144,
+        "mode": "press"
+      },
+      {
+        "t": 1500,
+        "cracks": 276,
+        "mode": "press"
+      },
+      {
+        "t": 2000,
+        "cracks": 392,
+        "mode": "press"
+      },
+      {
+        "t": 2500,
+        "cracks": 559,
+        "mode": "press"
+      },
+      {
+        "t": 3000,
+        "cracks": 609,
+        "mode": "press"
+      }
+    ],
+    "afterAll": {
+      "cracks": 1190,
+      "detached": 321,
+      "frags": 254,
+      "volumeRatioAtRelease": 0.8303365140351778,
+      "volumeRatio5sLater": 0.9582915540162408,
+      "events": {
+        "Contact": 4,
+        "Friction": 666,
+        "Compression": 116,
+        "Stretch": 56,
+        "CrackStart": 150,
+        "CrackPropagation": 1040,
+        "ShellBreak": 20,
+        "ShellPeel": 44,
+        "FragmentImpact": 916,
+        "StickyRelease": 0,
+        "BubblePop": 9,
+        "Rebound": 0
+      }
+    }
+  },
+  "diy": {
+    "mold": "bear",
+    "cracksAfterHold": 8,
+    "detached": 7,
+    "events": {
+      "Contact": 1,
+      "Friction": 188,
+      "Compression": 11,
+      "Stretch": 14,
+      "CrackStart": 0,
+      "CrackPropagation": 8,
+      "ShellBreak": 1,
+      "ShellPeel": 5,
+      "FragmentImpact": 13,
+      "StickyRelease": 0,
+      "BubblePop": 0,
+      "Rebound": 1
+    }
+  },
+  "lab": [
+    [
+      "慢回弹海绵 + 糖壳",
+      "0.75",
+      "3.51",
+      "423",
+      "81",
+      "0.903"
+    ],
+    [
+      "硅胶 + 糖壳",
+      "0.19",
+      "1.94",
+      "109",
+      "13",
+      "0.987"
+    ],
+    [
+      "软泥",
+      "0.41",
+      "1.60",
+      "0",
+      "0",
+      "0.975"
+    ]
+  ],
+  "mobile": {
+    "longPressCracks": 577,
+    "modeIn": "two-squeeze",
+    "modeOut": "two-stretch",
+    "modeOrbit": "two-orbit",
+    "compression": 70,
+    "stretch": 113,
+    "quality": "medium",
+    "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  "molds": [
+    {
+      "id": "ball",
+      "name": "圆圆脆脆球",
+      "buildMs": 264,
+      "cracks": 188
+    },
+    {
+      "id": "strawberry",
+      "name": "草莓",
+      "buildMs": 991,
+      "cracks": 190
+    },
+    {
+      "id": "peach",
+      "name": "桃子",
+      "buildMs": 724,
+      "cracks": 52
+    },
+    {
+      "id": "orange",
+      "name": "橘子",
+      "buildMs": 738,
+      "cracks": 78
+    },
+    {
+      "id": "watermelon",
+      "name": "西瓜",
+      "buildMs": 762,
+      "cracks": 82
+    },
+    {
+      "id": "grape",
+      "name": "葡萄",
+      "buildMs": 1020,
+      "cracks": 87
+    },
+    {
+      "id": "lemon",
+      "name": "柠檬",
+      "buildMs": 621,
+      "cracks": 192
+    },
+    {
+      "id": "pudding",
+      "name": "布丁",
+      "buildMs": 573,
+      "cracks": 95
+    },
+    {
+      "id": "macaron",
+      "name": "马卡龙",
+      "buildMs": 496,
+      "cracks": 170
+    },
+    {
+      "id": "donut",
+      "name": "甜甜圈",
+      "buildMs": 506,
+      "cracks": 143
+    },
+    {
+      "id": "cake",
+      "name": "奶油蛋糕",
+      "buildMs": 453,
+      "cracks": 29
+    },
+    {
+      "id": "bread",
+      "name": "面包",
+      "buildMs": 391,
+      "cracks": 122
+    },
+    {
+      "id": "icecream",
+      "name": "冰淇淋",
+      "buildMs": 500,
+      "cracks": 37
+    },
+    {
+      "id": "chocolate",
+      "name": "巧克力",
+      "buildMs": 308,
+      "cracks": 92
+    },
+    {
+      "id": "marshmallow",
+      "name": "棉花糖",
+      "buildMs": 397,
+      "cracks": 139
+    },
+    {
+      "id": "bear",
+      "name": "小熊",
+      "buildMs": 581,
+      "cracks": 57
+    },
+    {
+      "id": "paw",
+      "name": "猫爪",
+      "buildMs": 617,
+      "cracks": 90
+    },
+    {
+      "id": "bunny",
+      "name": "小兔子",
+      "buildMs": 606,
+      "cracks": 267
+    },
+    {
+      "id": "kitten",
+      "name": "小猫",
+      "buildMs": 840,
+      "cracks": 23
+    },
+    {
+      "id": "puppy",
+      "name": "小狗",
+      "buildMs": 608,
+      "cracks": 57
+    },
+    {
+      "id": "cloud",
+      "name": "云朵",
+      "buildMs": 512,
+      "cracks": 169
+    },
+    {
+      "id": "heart",
+      "name": "爱心",
+      "buildMs": 955,
+      "cracks": 75
+    },
+    {
+      "id": "star",
+      "name": "星星",
+      "buildMs": 677,
+      "cracks": 88
+    },
+    {
+      "id": "jelly",
+      "name": "透明果冻",
+      "buildMs": 962,
+      "cracks": 0
+    },
+    {
+      "id": "crystal",
+      "name": "水晶球",
+      "buildMs": 665,
+      "cracks": 104
+    },
+    {
+      "id": "galaxy",
+      "name": "星空凝胶",
+      "buildMs": 662,
+      "cracks": 61
+    },
+    {
+      "id": "bubbleball",
+      "name": "气泡球",
+      "buildMs": 562,
+      "cracks": 97
+    },
+    {
+      "id": "rainbow",
+      "name": "彩虹脆皮球",
+      "buildMs": 642,
+      "cracks": 23
+    }
+  ],
+  "perf": {
+    "low@1x": {
+      "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "canvasPx": {
+        "w": 1280,
+        "h": 800
+      },
+      "idle": {
+        "fps": {
+          "avg": 62,
+          "min": 61.5
+        },
+        "frameMs": 16.11,
+        "physMsPerStep": 3.63,
+        "stepsPerSec": 60,
+        "renderScale": {
+          "avg": 1,
+          "min": 1
+        },
+        "solverMs": 3.71,
+        "shellMs": 0.35,
+        "fragMs": 0.05,
+        "cracksEnd": 0,
+        "fragsEnd": 0
+      },
+      "press": {
+        "fps": {
+          "avg": 58.4,
+          "min": 57.2
+        },
+        "frameMs": 17.06,
+        "physMsPerStep": 4.98,
+        "stepsPerSec": 60.1,
+        "renderScale": {
+          "avg": 1,
+          "min": 1
+        },
+        "solverMs": 3.8,
+        "shellMs": 0.65,
+        "fragMs": 0.8,
+        "cracksEnd": 531,
+        "fragsEnd": 101
+      },
+      "afterRelease": {
+        "fps": {
+          "avg": 57.8,
+          "min": 57.2
+        },
+        "frameMs": 17.28,
+        "physMsPerStep": 4.73,
+        "stepsPerSec": 59.8,
+        "renderScale": {
+          "avg": 1,
+          "min": 1
+        },
+        "solverMs": 3.68,
+        "shellMs": 0.62,
+        "fragMs": 0.82,
+        "cracksEnd": 534,
+        "fragsEnd": 101
+      }
+    },
+    "medium@1x": {
+      "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "canvasPx": {
+        "w": 1126,
+        "h": 704
+      },
+      "idle": {
+        "fps": {
+          "avg": 58.6,
+          "min": 57.6
+        },
+        "frameMs": 17.09,
+        "physMsPerStep": 4.72,
+        "stepsPerSec": 60.1,
+        "renderScale": {
+          "avg": 0.88,
+          "min": 0.88
+        },
+        "solverMs": 4.74,
+        "shellMs": 0.34,
+        "fragMs": 0.04,
+        "cracksEnd": 0,
+        "fragsEnd": 0
+      },
+      "press": {
+        "fps": {
+          "avg": 54.8,
+          "min": 52.5
+        },
+        "frameMs": 18.2,
+        "physMsPerStep": 6.47,
+        "stepsPerSec": 59.9,
+        "renderScale": {
+          "avg": 0.88,
+          "min": 0.88
+        },
+        "solverMs": 4.44,
+        "shellMs": 0.69,
+        "fragMs": 1.01,
+        "cracksEnd": 606,
+        "fragsEnd": 107
+      },
+      "afterRelease": {
+        "fps": {
+          "avg": 54.7,
+          "min": 53.3
+        },
+        "frameMs": 18.19,
+        "physMsPerStep": 5.57,
+        "stepsPerSec": 59.9,
+        "renderScale": {
+          "avg": 0.88,
+          "min": 0.88
+        },
+        "solverMs": 4.05,
+        "shellMs": 0.62,
+        "fragMs": 1.4,
+        "cracksEnd": 608,
+        "fragsEnd": 109
+      }
+    },
+    "high@1x": {
+      "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "canvasPx": {
+        "w": 1126,
+        "h": 704
+      },
+      "idle": {
+        "fps": {
+          "avg": 48.8,
+          "min": 48.5
+        },
+        "frameMs": 20.5,
+        "physMsPerStep": 5.83,
+        "stepsPerSec": 60,
+        "renderScale": {
+          "avg": 1,
+          "min": 1
+        },
+        "solverMs": 5.38,
+        "shellMs": 0.37,
+        "fragMs": 0.03,
+        "cracksEnd": 0,
+        "fragsEnd": 0
+      },
+      "press": {
+        "fps": {
+          "avg": 51,
+          "min": 48.7
+        },
+        "frameMs": 19.67,
+        "physMsPerStep": 7.12,
+        "stepsPerSec": 59.6,
+        "renderScale": {
+          "avg": 0.89,
+          "min": 0.88
+        },
+        "solverMs": 5.35,
+        "shellMs": 0.7,
+        "fragMs": 0.92,
+        "cracksEnd": 632,
+        "fragsEnd": 110
+      },
+      "afterRelease": {
+        "fps": {
+          "avg": 51.1,
+          "min": 50
+        },
+        "frameMs": 19.59,
+        "physMsPerStep": 6.95,
+        "stepsPerSec": 60,
+        "renderScale": {
+          "avg": 0.88,
+          "min": 0.88
+        },
+        "solverMs": 4.92,
+        "shellMs": 0.63,
+        "fragMs": 1.63,
+        "cracksEnd": 635,
+        "fragsEnd": 117
+      }
+    },
+    "ultra@1x": {
+      "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "canvasPx": {
+        "w": 819,
+        "h": 512
+      },
+      "idle": {
+        "fps": {
+          "avg": 52.1,
+          "min": 51.8
+        },
+        "frameMs": 19.29,
+        "physMsPerStep": 7.05,
+        "stepsPerSec": 60,
+        "renderScale": {
+          "avg": 0.64,
+          "min": 0.64
+        },
+        "solverMs": 6.95,
+        "shellMs": 0.38,
+        "fragMs": 0.01,
+        "cracksEnd": 0,
+        "fragsEnd": 0
+      },
+      "press": {
+        "fps": {
+          "avg": 49.2,
+          "min": 48
+        },
+        "frameMs": 20.36,
+        "physMsPerStep": 8.64,
+        "stepsPerSec": 60.2,
+        "renderScale": {
+          "avg": 0.64,
+          "min": 0.64
+        },
+        "solverMs": 6.8,
+        "shellMs": 0.74,
+        "fragMs": 0.81,
+        "cracksEnd": 624,
+        "fragsEnd": 102
+      },
+      "afterRelease": {
+        "fps": {
+          "avg": 47.8,
+          "min": 47.3
+        },
+        "frameMs": 20.96,
+        "physMsPerStep": 8.21,
+        "stepsPerSec": 59.9,
+        "renderScale": {
+          "avg": 0.64,
+          "min": 0.64
+        },
+        "solverMs": 6.05,
+        "shellMs": 0.78,
+        "fragMs": 1.58,
+        "cracksEnd": 626,
+        "fragsEnd": 108
+      }
+    },
+    "low@2x": {
+      "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "canvasPx": {
+        "w": 1280,
+        "h": 800
+      },
+      "idle": {
+        "fps": {
+          "avg": 61.7,
+          "min": 61.1
+        },
+        "frameMs": 16.16,
+        "physMsPerStep": 3.93,
+        "stepsPerSec": 60,
+        "renderScale": {
+          "avg": 1,
+          "min": 1
+        },
+        "solverMs": 3.78,
+        "shellMs": 0.32,
+        "fragMs": 0.01,
+        "cracksEnd": 0,
+        "fragsEnd": 0
+      },
+      "press": {
+        "fps": {
+          "avg": 58.1,
+          "min": 57.2
+        },
+        "frameMs": 17.05,
+        "physMsPerStep": 5.15,
+        "stepsPerSec": 60.1,
+        "renderScale": {
+          "avg": 1,
+          "min": 1
+        },
+        "solverMs": 3.87,
+        "shellMs": 0.69,
+        "fragMs": 0.79,
+        "cracksEnd": 530,
+        "fragsEnd": 101
+      },
+      "afterRelease": {
+        "fps": {
+          "avg": 57.7,
+          "min": 57.2
+        },
+        "frameMs": 17.29,
+        "physMsPerStep": 4.55,
+        "stepsPerSec": 60,
+        "renderScale": {
+          "avg": 1,
+          "min": 1
+        },
+        "solverMs": 3.55,
+        "shellMs": 0.6,
+        "fragMs": 0.87,
+        "cracksEnd": 533,
+        "fragsEnd": 101
+      }
+    },
+    "medium@2x": {
+      "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "canvasPx": {
+        "w": 1228,
+        "h": 768
+      },
+      "idle": {
+        "fps": {
+          "avg": 52.2,
+          "min": 44.2
+        },
+        "frameMs": 18.67,
+        "physMsPerStep": 4.92,
+        "stepsPerSec": 59.4,
+        "renderScale": {
+          "avg": 0.64,
+          "min": 0.64
+        },
+        "solverMs": 4.55,
+        "shellMs": 0.38,
+        "fragMs": 0,
+        "cracksEnd": 0,
+        "fragsEnd": 0
+      },
+      "press": {
+        "fps": {
+          "avg": 50.8,
+          "min": 49.3
+        },
+        "frameMs": 19.79,
+        "physMsPerStep": 6.4,
+        "stepsPerSec": 59.9,
+        "renderScale": {
+          "avg": 0.64,
+          "min": 0.64
+        },
+        "solverMs": 4.46,
+        "shellMs": 0.71,
+        "fragMs": 0.97,
+        "cracksEnd": 613,
+        "fragsEnd": 108
+      },
+      "afterRelease": {
+        "fps": {
+          "avg": 50.1,
+          "min": 48.6
+        },
+        "frameMs": 19.84,
+        "physMsPerStep": 5.81,
+        "stepsPerSec": 59.9,
+        "renderScale": {
+          "avg": 0.64,
+          "min": 0.64
+        },
+        "solverMs": 3.97,
+        "shellMs": 0.57,
+        "fragMs": 1.2,
+        "cracksEnd": 614,
+        "fragsEnd": 110
+      }
+    },
+    "high@2x": {
+      "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "canvasPx": {
+        "w": 1408,
+        "h": 880
+      },
+      "idle": {
+        "fps": {
+          "avg": 32,
+          "min": 24
+        },
+        "frameMs": 31.7,
+        "physMsPerStep": 5.79,
+        "stepsPerSec": 57.7,
+        "renderScale": {
+          "avg": 0.68,
+          "min": 0.55
+        },
+        "solverMs": 5.61,
+        "shellMs": 0.4,
+        "fragMs": 0.03,
+        "cracksEnd": 0,
+        "fragsEnd": 0
+      },
+      "press": {
+        "fps": {
+          "avg": 41.3,
+          "min": 40
+        },
+        "frameMs": 24.18,
+        "physMsPerStep": 7.43,
+        "stepsPerSec": 59.4,
+        "renderScale": {
+          "avg": 0.55,
+          "min": 0.55
+        },
+        "solverMs": 5.19,
+        "shellMs": 0.81,
+        "fragMs": 1.11,
+        "cracksEnd": 637,
+        "fragsEnd": 116
+      },
+      "afterRelease": {
+        "fps": {
+          "avg": 40.5,
+          "min": 39.5
+        },
+        "frameMs": 24.56,
+        "physMsPerStep": 7,
+        "stepsPerSec": 60,
+        "renderScale": {
+          "avg": 0.55,
+          "min": 0.55
+        },
+        "solverMs": 4.52,
+        "shellMs": 0.62,
+        "fragMs": 1.65,
+        "cracksEnd": 638,
+        "fragsEnd": 121
+      }
+    },
+    "ultra@2x": {
+      "gl": "ANGLE (Intel, Intel(R) UHD Graphics (0x000046A3) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "canvasPx": {
+        "w": 1408,
+        "h": 880
+      },
+      "idle": {
+        "fps": {
+          "avg": 25.4,
+          "min": 18
+        },
+        "frameMs": 38.86,
+        "physMsPerStep": 6.95,
+        "stepsPerSec": 57.5,
+        "renderScale": {
+          "avg": 0.74,
+          "min": 0.64
+        },
+        "solverMs": 6.82,
+        "shellMs": 0.34,
+        "fragMs": 0.02,
+        "cracksEnd": 0,
+        "fragsEnd": 0
+      },
+      "press": {
+        "fps": {
+          "avg": 33.6,
+          "min": 27.6
+        },
+        "frameMs": 29.26,
+        "physMsPerStep": 8.32,
+        "stepsPerSec": 59.1,
+        "renderScale": {
+          "avg": 0.55,
+          "min": 0.55
+        },
+        "solverMs": 6.49,
+        "shellMs": 0.65,
+        "fragMs": 0.84,
+        "cracksEnd": 596,
+        "fragsEnd": 96
+      },
+      "afterRelease": {
+        "fps": {
+          "avg": 33.5,
+          "min": 32.6
+        },
+        "frameMs": 29.8,
+        "physMsPerStep": 8.01,
+        "stepsPerSec": 59.8,
+        "renderScale": {
+          "avg": 0.55,
+          "min": 0.55
+        },
+        "solverMs": 5.75,
+        "shellMs": 0.67,
+        "fragMs": 1.47,
+        "cracksEnd": 601,
+        "fragsEnd": 102
+      }
+    },
+    "cores": {
+      "cores": 16,
+      "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36"
+    }
+  }
+}
