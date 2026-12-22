@@ -194,8 +194,13 @@ test('settings: quality and audio settings persist; pure ASMR and endless modes 
   expect((await stats(page)).quality).toBe('low');
   await page.getByRole('button', { name: '高', exact: true }).click();
   await page.getByRole('slider', { name: '音量' }).fill('40');
+  await page.getByRole('slider', { name: '音色' }).fill('20');
   await page.getByRole('checkbox').first().check();
   await shot(page, '13-settings');
+  await page.reload();
+  await page.waitForFunction(() => window.__crackle?.ready());
+  await expect(page.getByRole('slider', { name: '音量' })).toHaveValue('40');
+  await expect(page.getByRole('slider', { name: '音色' })).toHaveValue('20');
   await page.goto('./#/asmr');
   await page.waitForTimeout(800);
   await expect(page.locator('.topbar')).toHaveCount(0);

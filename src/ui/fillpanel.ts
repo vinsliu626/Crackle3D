@@ -2,8 +2,10 @@
 // size and wall; the numbers go straight into the solver (resolveFilling, buildStructure), and clicking the toy moves
 // the selected sac there. The toy is drawn see-through in this step so the sacs can be seen.
 import { h, slider, color, range } from './dom';
+import { options, picker, tabbed, type Option } from './pictures';
+import { QUICK_FILLINGS, center, make } from '../game/choices';
 import { FILLINGS, FILLING_TYPES, resolveFilling, type FillingKind, type FillingType, type FillingSliders } from '../physics/materials';
-import { LIMITS, defaultCapsule, type Capsule, type Recipe } from '../game/recipe';
+import { LIMITS, type Capsule, type Recipe } from '../game/recipe';
 import type { Bounds } from '../geometry/tetmesh';
 
 export interface FillUi {
@@ -37,34 +39,7 @@ const MORE: [keyof FillingSliders, string, string][] = [
   ['wall', '囊壁厚度', '越厚越硬、越不容易破'], ['speed', '流动速度', '破了以后往外流的快慢'], ['clarity', '浓度', '越低越透明'],
 ];
 
-/** One-tap starting points; every value can be changed afterwards. */
-const QUICK: [string, (B: Bounds) => Capsule[]][] = [
-  ['草莓爆浆', (B) => [make(B, 'jam', { fill: 0.95, pressure: 0.5, burst: 0.3 })]],
-  ['蜂蜜流心', (B) => [make(B, 'honey', { fill: 0.95, visc: 0.4, burst: 0.35 })]],
-  ['双层流心', (B) => [{ ...make(B, 'creamfill', { fill: 0.95, visc: 0.3, pressure: 0.5, burst: 0.3 }), inner: { type: 'chocosauce', color: FILLINGS.chocosauce.color, ratio: 0.62 } }]],
-  ['彩珠炸弹', (B) => [make(B, 'beadsfill', { fill: 1, pressure: 0.6, burst: 0.25 })]],
-  ['隐藏爱心', (B) => [make(B, 'hiddenheart', { fill: 1, pressure: 0.4, burst: 0.3 })]],
-  ['两个小囊', (B) => {
-    const dx = (B.max[0] - B.min[0]) * 0.2;
-    return [{ ...make(B, 'jam', { burst: 0.3 }, 0.62), x: -dx }, { ...make(B, 'blueberry', { burst: 0.3 }, 0.62), x: dx }];
-  }],
-];
-
-function center(B: Bounds): [number, number, number] { return [(B.min[0] + B.max[0]) / 2, (B.min[1] + B.max[1]) / 2, (B.min[2] + B.max[2]) / 2]; }
-/** A sac that fits the toy: half of its smallest half-extent. */
-function fitRadius(B: Bounds): number { return Math.max(0.2, Math.min(B.max[0] - B.min[0], B.max[1] - B.min[1], B.max[2] - B.min[2]) * 0.3); }
-function make(B: Bounds, type: FillingType, s: Partial<FillingSliders> = {}, k = 1): Capsule {
-  const [x, y, z] = center(B), c = defaultCapsule(type, x, y, z, fitRadius(B) * k);
-  Object.assign(c.sliders, s);
-  return c;
-}
-
-function typePick(value: FillingType, on: (t: FillingType) => void, label: string): HTMLSelectElement {
-  const s = h('select', { 'aria-label': label, onchange: (e: Event) => on((e.target as HTMLSelectElement).value as FillingType) },
-    ...KINDS.map(([k, name]) => h('optgroup', { label: name }, ...FILLING_TYPES.filter((t) => FILLINGS[t].kind === k).map((t) => h('option', { value: t }, FILLINGS[t].name)))));
-  s.value = value;
-  return s;
-}
+const byKind = (value: FillingType): [string, Option[]][] => KINDS.map(([k, name]) => [name, FILLING_TYPES.filter((t) => FILLINGS[t].kind === k).map((t) => ({ id: t, name: FILLINGS[t].name, on: t === value }))]);
 
 export function fillPanel(ctx: FillCtx, ui: FillUi, notes: HTMLElement): HTMLElement {
   const r = ctx.recipe(), L = r.fillings, B = ctx.bounds();
@@ -80,7 +55,7 @@ export function fillPanel(ctx: FillCtx, ui: FillUi, notes: HTMLElement): HTMLEle
   };
   return h('div', null,
     h('p', { class: 'lead' }, '在内芯里注入夹心。用力捏到囊壁撑不住就会爆浆；外面的壳没裂开时，夹心流不出来。这一步可以跳过。'),
-    h('div', { class: 'chips' }, ...QUICK.map(([name, mk]) => h('button', { class: 'chip', onclick: () => add(mk(B)) }, name))),
+    options('quick', QUICK_FILLINGS.map(([name]) => ({ id: name, name })), (id) => add(QUICK_FILLINGS.find(([name]) => name === id)![1](B))),
     L.length ? h('div', { class: 'row sacs' }, ...L.map((k, i) => h('button', { class: 'chip sac' + (i === ui.sel ? ' on' : ''), 'aria-pressed': String(i === ui.sel), onclick: () => { ui.sel = i; ctx.rerender(); } },
       h('i', { style: `background:${k.color}` }), `${i + 1} ${FILLINGS[k.type].name}`))) : h('p', { class: 'small' }, '现在是实心的。点上面任意一个开始，或自己加一个。'),
     h('div', { class: 'row' },
@@ -95,8 +70,8 @@ function editor(ctx: FillCtx, ui: FillUi, c: Capsule, set: (fn: (q: Capsule) => 
   const size = Math.cbrt(c.rx * c.ry * c.rz), clampR = (v: number) => Math.min(1.2, Math.max(0.12, v));
   const pct = (v: number, lo: number, hi: number) => `${Math.round(((v - lo) / (hi - lo)) * 100)}%`;
   return h('div', { class: 'part' },
+    tabbed('夹心种类', 'filling', byKind(c.type), (v) => { const t = v as FillingType; set((q) => { q.type = t; q.color = FILLINGS[t].color; if (FILLINGS[t].kind === 'gas') q.inner = null; }, 50); ctx.rerender(); }),
     h('div', { class: 'row' },
-      typePick(c.type, (t) => { set((q) => { q.type = t; q.color = FILLINGS[t].color; if (FILLINGS[t].kind === 'gas') q.inner = null; }, 50); ctx.rerender(); }, '夹心种类'),
       color('颜色', c.color, (v) => set((q) => { q.color = v; })),
       h('button', { class: 'chip danger', onclick: () => { ctx.edit((r) => { r.fillings.splice(ui.sel, 1); }, 50); ctx.rerender(); } }, '去掉')),
     h('p', { class: 'small' }, '直接点或拖捏捏，可以把它移到手指下面。'),
@@ -114,8 +89,8 @@ function editor(ctx: FillCtx, ui: FillUi, c: Capsule, set: (fn: (q: Capsule) => 
       h('button', { class: 'chip' + (c.inner ? ' on' : ''), 'aria-pressed': String(!!c.inner), onclick: () => {
         set((q) => { q.inner = q.inner ? null : { type: q.type === 'creamfill' ? 'chocosauce' : 'creamfill', color: FILLINGS[q.type === 'creamfill' ? 'chocosauce' : 'creamfill'].color, ratio: 0.6 }; }, 50); ctx.rerender();
       } }, '中间再包一种'),
-      c.inner ? typePick(c.inner.type, (t) => { set((q) => { if (q.inner) { q.inner.type = t; q.inner.color = FILLINGS[t].color; } }, 50); ctx.rerender(); }, '中间那层的种类') : null,
       c.inner ? color('颜色', c.inner.color, (v) => set((q) => { if (q.inner) q.inner.color = v; })) : null),
+    c.inner ? picker('中间那层的种类', 'filling', byKind(c.inner.type), (v) => { const t = v as FillingType; set((q) => { if (q.inner) { q.inner.type = t; q.inner.color = FILLINGS[t].color; } }, 50); ctx.rerender(); }) : null,
     c.inner ? range('中间大小', c.inner.ratio, 0.3, 0.8, (v) => set((q) => { if (q.inner) q.inner.ratio = v; }), (v) => `${Math.round(v * 100)}%`) : null,
     ctx.advanced ? h('div', { class: 'resolved', title: '物理求解器实际使用的参数' }, h('span', { class: 'small' }, '求解器参数'),
       h('dl', null, ...([['流动性', f.conduct.toFixed(2)], ['屈服压强', f.yieldP.toFixed(3)], ['破裂压强', f.burstP.toFixed(3)], ['液体占比', `${Math.round(f.fill * 100)}%`], ['过量填充', `${Math.round((f.overfill - 1) * 100)}%`], ['密度', f.density.toFixed(2)]] as [string, string][]).flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)]))) : null);

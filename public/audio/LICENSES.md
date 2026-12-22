@@ -8,5 +8,5 @@ commercial use and modification allowed, no attribution required). Credit is kep
 | crunch-614367.mp3 | nicoproson, "Egg Shell – opened and crunched.wav", https://freesound.org/people/nicoproson/sounds/614367/ (public LQ preview MP3) | CC0 1.0 |
 | squelch-583831.mp3 | septalium1, "Squelching Noises", https://freesound.org/people/septalium1/sounds/583831/ (public LQ preview MP3) | CC0 1.0 |
 
-The game slices short grains from these files at runtime (onset detection) and layers them with
-synthesized sounds. All other sounds are synthesized in the browser.
+The game cuts runs from these files at runtime (onset detection), plays them slower and layers them with
+modelled fracture sounds (`src/audio/grains.ts`). All other sounds are computed in the browser.

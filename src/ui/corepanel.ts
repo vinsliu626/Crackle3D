@@ -1,7 +1,8 @@
 // DIY step 2: the core. A main material, up to three blended in by volume (the blend is interpolated into one
 // material, see resolveCore), its sliders (basic + advanced), and regions of other materials inside the core (an
 // outer band, a ball, a half). The numbers shown are the resolved solver parameters, so a blend visibly moves them.
-import { h, slider, color, select, range, seg } from './dom';
+import { h, slider, color, range } from './dom';
+import { options, picker, shapes, type Option } from './pictures';
 import { FILLERS, FILLER_ADV_KEYS, resolveCore, type FillerType, type FillerSliders } from '../physics/materials';
 import { FILLER_TYPES, LIMITS, type Recipe, type CoreRegion, type RegionShape } from '../game/recipe';
 import type { Bounds } from '../geometry/tetmesh';
@@ -27,22 +28,20 @@ const FILLER_ADV_LABELS: Record<(typeof FILLER_ADV_KEYS)[number], [string, strin
 const SHAPES: [RegionShape, string][] = [['band', '外圈一层'], ['sphere', '一个球'], ['top', '上半'], ['bottom', '下半'], ['left', '左半'], ['right', '右半']];
 const REBUILD = 260;
 
-const typeOpts = (exclude: FillerType[]): [string, string][] => FILLER_TYPES.filter((t) => !exclude.includes(t)).map((t) => [t, FILLERS[t].name]);
+const typeOpts = (value: FillerType, exclude: FillerType[] = []): Option[] => FILLER_TYPES.filter((t) => !exclude.includes(t)).map((t) => ({ id: t, name: FILLERS[t].name, on: t === value }));
 
 export function corePanel(ctx: CoreCtx): HTMLElement {
   const r = ctx.recipe(), f = r.filler;
   const mainShare = 1 - f.blend.reduce((a, b) => a + b.ratio, 0);
   const blendRows = f.blend.map((b, i) => h('div', { class: 'blend' },
+    picker('混入的材料', 'core', [['', typeOpts(b.type, [f.type, ...f.blend.filter((_, j) => j !== i).map((o) => o.type)])]], (v) => { ctx.edit((q) => { q.filler.blend[i].type = v as FillerType; }, 50); ctx.rerender(); }),
     h('div', { class: 'row' },
-      select(typeOpts([f.type, ...f.blend.filter((_, j) => j !== i).map((o) => o.type)]), b.type, (v) => { ctx.edit((q) => { q.filler.blend[i].type = v as FillerType; }, 50); ctx.rerender(); }),
       h('button', { class: 'chip danger', onclick: () => { ctx.edit((q) => { q.filler.blend.splice(i, 1); }, 50); ctx.rerender(); } }, '去掉')),
     range('比例', b.ratio, 0.05, 0.9, (v) => ctx.edit((q) => { setRatio(q, i, v); }, REBUILD), (v) => `${Math.round(v * 100)}%`)));
   const adv = ctx.advanced ? FILLER_ADV_KEYS.map((k) => slider(FILLER_ADV_LABELS[k][0], f.sliders[k] ?? 0.5, (v) => ctx.edit((q) => { q.filler.sliders[k] = v; }, REBUILD), FILLER_ADV_LABELS[k][1])) : [];
   return h('div', null,
     h('p', { class: 'lead' }, '倒进模具的内芯。可以混合几种材料（比例会真正改变刚度、回弹和黏性），也可以在里面放一块别的材料。'),
-    h('div', { class: 'chips' }, ...FILLER_TYPES.map((t) => h('button', { class: 'chip' + (t === f.type ? ' on' : ''), onclick: () => {
-      ctx.edit((q) => { q.filler.type = t; q.filler.blend = q.filler.blend.filter((b) => b.type !== t); }, 50); ctx.rerender();
-    } }, FILLERS[t].name))),
+    options('core', typeOpts(f.type), (id) => { const t = id as FillerType; ctx.edit((q) => { q.filler.type = t; q.filler.blend = q.filler.blend.filter((b) => b.type !== t); }, 50); ctx.rerender(); }),
     h('h3', null, '混合'),
     h('p', { class: 'small' }, f.blend.length ? `${FILLERS[f.type].name} ${Math.round(mainShare * 100)}% + ${f.blend.map((b) => `${FILLERS[b.type].name} ${Math.round(b.ratio * 100)}%`).join(' + ')}` : `只有 ${FILLERS[f.type].name}。可以再混入最多 ${LIMITS.blend} 种。`),
     ...blendRows,
@@ -98,11 +97,11 @@ function regionRow(ctx: CoreCtx, g: CoreRegion, i: number): HTMLElement {
   const sizeLabel = g.shape === 'band' ? '厚度' : g.shape === 'sphere' ? '半径' : '占比';
   const sizeRange: [number, number] = g.shape === 'band' ? [0.06, 0.6] : g.shape === 'sphere' ? [0.15, 1.2] : [0.1, 0.9];
   return h('div', { class: 'part' },
+    picker('分区材料', 'core', [['', typeOpts(g.type)]], (v) => { set((q) => { q.type = v as FillerType; q.blend = q.blend.filter((x) => x.type !== v); }, 50); ctx.rerender(); }),
     h('div', { class: 'row' },
-      select(typeOpts([]), g.type, (v) => { set((q) => { q.type = v as FillerType; q.blend = q.blend.filter((x) => x.type !== v); }, 50); ctx.rerender(); }),
       color('颜色', g.color, (v) => set((q) => { q.color = v; })),
       h('button', { class: 'chip danger', onclick: () => { ctx.edit((r) => { r.regions.splice(i, 1); }, 50); ctx.rerender(); } }, '删除')),
-    seg(SHAPES, g.shape, (v) => { set((q) => { q.shape = v; q.size = v === 'band' ? 0.22 : v === 'sphere' ? 0.5 : 0.5; }, 50); ctx.rerender(); }),
+    shapes(SHAPES, 'core-', g.shape, (v) => { set((q) => { q.shape = v; q.size = v === 'band' ? 0.22 : v === 'sphere' ? 0.5 : 0.5; }, 50); ctx.rerender(); }),
     range(sizeLabel, Math.min(sizeRange[1], Math.max(sizeRange[0], g.size)), sizeRange[0], sizeRange[1], (v) => set((q) => { q.size = v; }), (v) => g.shape === 'band' || g.shape === 'sphere' ? v.toFixed(2) : `${Math.round(v * 100)}%`),
     g.shape === 'sphere' ? range('左右', g.x, b.min[0], b.max[0], (v) => set((q) => { q.x = v; })) : null,
     g.shape === 'sphere' ? range('上下', g.y, b.min[1], b.max[1], (v) => set((q) => { q.y = v; })) : null,

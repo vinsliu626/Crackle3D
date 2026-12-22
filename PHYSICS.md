@@ -110,6 +110,8 @@
 
 物理在发生的那一步把事件写进总线：Contact、Friction、Compression、Stretch、CrackStart、CrackPropagation、ShellBreak、ShellPeel、FragmentImpact、StickyRelease、BubblePop、Rebound，以及夹心的 SacBurst（囊破）、Spill（流出一份）、FluidImpact（夹心落到桌面或捏捏上）、CoreTear（裂口长了一格）。每个事件带位置、能量、尺寸、速度、表面类型。音频、震动和 HUD 只读事件，不反过来驱动物理。
 
+揉搓声用的滑动量 `cont.slide`（`world.ts` 的 `slideUnder`）= 接触区里的表皮节点在**一整帧**里相对手指走过的切向距离 ÷ 帧时长。不能用求解器里每个子步的接触滑移 `Contactor.slip` 来平均：手指静止按住时，表皮在子步之间来回抖动约 13 单位/秒，净位移却几乎是 0，拿它当滑动量就会变成按住不放时一直“嘶嘶”响。`slip` 仍然只供摩擦和脆壳求解使用。
+
 ## 求解器的局限（如实说明）
 
 - **刚度上限**：small-steps XPBD 的有效刚度受子步数限制。材质表里的 μ、体积模量是“求解器单位”，不是帕斯卡；硅胶、果冻在低画质（7 子步）下会比高画质略软。画质只改变子步数，不会关闭任何约束。

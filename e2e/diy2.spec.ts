@@ -91,6 +91,33 @@ test('mold editor: stretch, merge a shape, draw an outline mold that simulates a
   noErrors(errors);
 });
 
+test('every option in every step shows a picture that loads', async ({ page }) => {
+  const errors = await open(page, '#/diy');
+  await page.getByRole('button', { name: '新做一个' }).click();
+  await ready(page, 'ball');
+  const shown: Record<string, number> = {};
+  const check = async (step: string) => {
+    const pics = await page.evaluate(async () => {
+      const urls = [...document.querySelectorAll('.panel .pic')].map((e) => /url\("(.+)"\)/.exec(getComputedStyle(e).backgroundImage)?.[1] ?? '');
+      const ok = new Map<string, boolean>();
+      for (const u of new Set(urls)) ok.set(u, !!u && await new Promise<boolean>((r) => { const i = new Image(); i.onload = () => r(i.naturalWidth > 0); i.onerror = () => r(false); i.src = u; }));
+      return { n: urls.length, bad: urls.filter((u) => !ok.get(u)).length };
+    });
+    expect(pics.bad, step).toBe(0);
+    shown[step] = pics.n;
+  };
+  await check('mold');
+  for (const [name, step] of [['调填充', 'core'], ['包夹心', 'filling'], ['加装饰', 'decor'], ['裹脆壳', 'shell']] as const) {
+    await page.locator('.steps .step', { hasText: name }).click();
+    await ready(page);
+    if (step === 'filling') { await page.getByRole('button', { name: '草莓爆浆' }).click(); await ready(page); }
+    await check(step);
+  }
+  expect(shown.mold).toBe(33); expect(shown.core).toBe(16); expect(shown.filling).toBeGreaterThan(6); expect(shown.decor).toBe(22); expect(shown.shell).toBe(18);
+  record('diy2-pictures', shown);
+  noErrors(errors);
+});
+
 test('core: a 70/30 foam + silicone blend moves the solver parameters; a top region of rubber is its own material', async ({ page }) => {
   const errors = await open(page, '#/diy');
   await page.getByRole('button', { name: '新做一个' }).click();
@@ -106,8 +133,10 @@ test('core: a 70/30 foam + silicone blend moves the solver parameters; a top reg
   expect(Number(after[0])).toBeGreaterThan(Number(before[0])); // shear stiffness up
   expect(Number(after[3])).toBeLessThan(Number(before[3])); // creep down (silicone barely creeps)
   await page.getByRole('button', { name: '+ 加一个分区' }).click();
-  await page.locator('.part .seg').getByRole('button', { name: '上半' }).click();
-  await page.locator('.part select').selectOption('rubber');
+  await page.locator('.part .shapes').getByRole('button', { name: '上半' }).click();
+  await page.locator('.part .picker summary').click();
+  await page.locator('.part .picker').getByRole('button', { name: '橡胶' }).click();
+  await expect(page.locator('.part .picker summary')).toContainText('橡胶');
   await page.waitForTimeout(900);
   await ready(page);
   await shot(page, 'diy2-03-core');

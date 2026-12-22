@@ -1,23 +1,49 @@
-// Web Audio engine: plays the director's voice plans with real recorded grains (CC0, see
-// public/audio/LICENSES.md) layered with synthesis, plus continuous layers driven every physics
-// step (rubbing, wet squelch bed, stretch creak, rebound air). Created on the first user gesture.
+// Web Audio engine: plays the director's voice plans. Every voice is a short piece of sound that really has the
+// structure of something breaking, tearing or squelching: grains modelled from the physics of rupture (grains.ts),
+// layered with runs cut from two real recordings (CC0, see public/audio/LICENSES.md) played slower, so small things
+// sound like something the size of a hand. No oscillators. Continuous layers (rubbing, wet squeezing, rebound air)
+// are driven every physics step. Created on the first user gesture.
 import type { ToyState } from '../physics/toystate';
 import type { ContinuousState, PhysEvent } from '../physics/events';
 
 /** What the engine reads after each physics step: the step's events and continuous drive values. */
 export interface AudioFeed { readonly time: number; readonly bus: { readonly events: readonly PhysEvent[]; readonly count: number; readonly cont: ContinuousState } }
 import { Director, VoiceCtx, VoicePlan, clamp } from './director';
-import { SHELLS } from '../physics/materials';
+import { SHELLS, type ShellVoice, type FillingVoice } from '../physics/materials';
+import { FRACTURE, WET, chip, crunch, skinPop, squelch, tear, type FractureTone, type WetTone } from './grains';
 
 interface Grain { offset: number; dur: number; norm: number }
 interface Bank { buf: AudioBuffer; short: Grain[]; long: Grain[] }
 
-export interface AudioSettings { volume: number; muted: boolean; samples: boolean }
+export interface AudioSettings {
+  volume: number; muted: boolean; samples: boolean;
+  /** 0 = soft and round, 1 = crisp: how much of the top end gets through. */
+  tone: number;
+}
+
+type GrainKind = 'snap' | 'run' | 'plate' | 'peel' | 'chip' | 'soft' | 'rub' | 'wet' | 'gush' | 'skin' | 'rip';
+const fr = (v: string): FractureTone => FRACTURE[v as ShellVoice] ?? FRACTURE.sugar;
+const wt = (v: string): WetTone => WET[v as FillingVoice] ?? WET.jam;
+/** A soft core tearing: the fracture of something with no hard pieces in it. */
+const ripTone = (v: string): FractureTone => { const w = wt(v); return { lo: w.lo * 1.1, hi: w.hi * 1.9, q: 1.3, cut: w.cut * 1.15, body: 0.4, crumb: 1 }; };
+const GRAINS: Record<GrainKind, { n: number; make: (sr: number, voice: string, k: number) => Float32Array }> = {
+  snap: { n: 10, make: (sr, v, k) => crunch(sr, fr(v), 0.02 + 0.13 * k, Math.random) },
+  run: { n: 7, make: (sr, v, k) => crunch(sr, fr(v), 0.32 + 0.25 * k, Math.random) },
+  plate: { n: 5, make: (sr, v, k) => crunch(sr, fr(v), 0.75 + 0.25 * k, Math.random) },
+  peel: { n: 5, make: (sr, v, k) => tear(sr, fr(v), 0.3, 90 + 60 * k, Math.random) },
+  chip: { n: 8, make: (sr, v) => chip(sr, fr(v), false, Math.random) },
+  soft: { n: 4, make: (sr, v) => chip(sr, fr(v), true, Math.random) },
+  rub: { n: 6, make: (sr, v, k) => tear(sr, fr(v), 0.1 + 0.08 * k, 60 + 40 * k, Math.random) },
+  wet: { n: 8, make: (sr, v, k) => squelch(sr, wt(v), 0.09 + 0.12 * k, Math.random) },
+  gush: { n: 3, make: (sr, v) => squelch(sr, wt(v), 0.6, Math.random) },
+  skin: { n: 3, make: (sr, v) => skinPop(sr, wt(v), Math.random) },
+  rip: { n: 5, make: (sr, v, k) => tear(sr, ripTone(v), 0.18 + 0.12 * k, 55 + 40 * k, Math.random) },
+};
 
 export class AudioEngine {
   ctx: AudioContext | null = null;
   readonly director = new Director();
-  settings: AudioSettings = { volume: 0.85, muted: false, samples: true };
+  settings: AudioSettings = { volume: 0.85, muted: false, samples: true, tone: 0.5 };
   /** Measured counters for the lab / tests. */
   readonly stats = { played: 0, active: 0, peakActive: 0, grains: 0, synth: 0, state: 'off' as string };
   panOf: (x: number, y: number, z: number) => number = (x) => clamp(x / 1.6, -1, 1);
@@ -26,15 +52,19 @@ export class AudioEngine {
   private noise!: AudioBuffer;
   private crunch: Bank | null = null;
   private squelch: Bank | null = null;
+  /** Modelled grains by kind and material, built a few at a time while nothing sounds. */
+  private grains = new Map<string, AudioBuffer[]>();
+  private todo: [GrainKind, string][] = [];
+  private prepared: VoiceCtx | null = null;
+  private shelf!: BiquadFilterNode; private dip!: BiquadFilterNode;
   private rub!: { gain: GainNode; filter: BiquadFilterNode; pan: StereoPannerNode };
-  private bed!: { gain: GainNode; filter: BiquadFilterNode; src: AudioBufferSourceNode | null };
-  private creak!: { gain: GainNode; osc: OscillatorNode; filter: BiquadFilterNode };
+  private bed!: { gain: GainNode; filter: BiquadFilterNode; wet: GainNode };
   private air!: { gain: GainNode; filter: BiquadFilterNode };
   /** Filling running out through a tear, and filling moving about inside the sacs. */
   private flow!: { gain: GainNode; filter: BiquadFilterNode };
   private slosh!: { gain: GainNode; filter: BiquadFilterNode };
   private anchorA = 0; private anchorP = 0;
-  private rubGrainT = 0;
+  private rubGrainT = 0; private creakT = 0;
 
   /** Must be called from a user gesture (browsers keep audio suspended until then). */
   async unlock(): Promise<void> {
@@ -43,26 +73,31 @@ export class AudioEngine {
     if (!AC) return;
     const ctx = new AC({ latencyHint: 'interactive' });
     this.ctx = ctx;
-    // voices -> bus -> (dry + small room) -> glue compressor -> brick-wall limiter -> master -> out
-    this.bus = ctx.createGain();
+    // voices -> bus -> (dry + small room) -> tone -> glue compressor -> brick-wall limiter -> master -> out
+    // The compressors only catch peaks: quiet moments between cracks must stay quiet.
+    this.bus = ctx.createGain(); this.bus.gain.value = 1;
+    this.dip = ctx.createBiquadFilter(); this.dip.type = 'peaking'; this.dip.frequency.value = 3200; this.dip.Q.value = 0.7;
+    this.shelf = ctx.createBiquadFilter(); this.shelf.type = 'highshelf'; this.shelf.frequency.value = 4600;
+    this.setTone(this.settings.tone);
     const glue = ctx.createDynamicsCompressor();
-    glue.threshold.value = -20; glue.ratio.value = 3; glue.attack.value = 0.005; glue.release.value = 0.15; glue.knee.value = 8;
+    glue.threshold.value = -14; glue.ratio.value = 2; glue.attack.value = 0.012; glue.release.value = 0.12; glue.knee.value = 12;
     const limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -4; limiter.knee.value = 0; limiter.ratio.value = 20; limiter.attack.value = 0.001; limiter.release.value = 0.1;
+    limiter.threshold.value = -4; limiter.knee.value = 0; limiter.ratio.value = 20; limiter.attack.value = 0.001; limiter.release.value = 0.08;
     this.master = ctx.createGain();
     this.master.gain.value = this.settings.muted ? 0 : this.settings.volume;
     const room = ctx.createConvolver();
-    room.buffer = roomIR(ctx, 0.32);
-    const send = ctx.createGain(); send.gain.value = 0.1;
-    this.bus.connect(glue); this.bus.connect(send); send.connect(room); room.connect(glue);
-    glue.connect(limiter); limiter.connect(this.master); this.master.connect(ctx.destination);
+    room.buffer = roomIR(ctx, 0.26);
+    const send = ctx.createGain(); send.gain.value = 0.12;
+    this.bus.connect(this.dip); this.bus.connect(send); send.connect(room); room.connect(this.dip);
+    this.dip.connect(this.shelf); this.shelf.connect(glue); glue.connect(limiter); limiter.connect(this.master); this.master.connect(ctx.destination);
     this.noise = whiteNoise(ctx, 2);
     this.buildLayers();
     await ctx.resume().catch(() => {});
     this.stats.state = ctx.state;
     const base = import.meta.env.BASE_URL;
-    this.crunch = await this.loadBank(`${base}audio/crunch-614367.mp3`, 0.028, 0.075);
-    this.squelch = await this.loadBank(`${base}audio/squelch-583831.mp3`, 0.05, 0.12);
+    this.crunch = await this.loadBank(`${base}audio/crunch-614367.mp3`, [0.03, 0.09], [0.12, 0.42]);
+    this.squelch = await this.loadBank(`${base}audio/squelch-583831.mp3`, [0.08, 0.2], [0.2, 0.55]);
+    this.wetLoop();
   }
 
   setVolume(v: number, muted = this.settings.muted): void {
@@ -70,12 +105,20 @@ export class AudioEngine {
     if (this.ctx) this.master.gain.setTargetAtTime(muted ? 0 : this.settings.volume, this.ctx.currentTime, 0.03);
   }
 
-  private async loadBank(url: string, shortLen: number, longLen: number): Promise<Bank | null> {
+  /** 0 = soft and round, 1 = crisp. */
+  setTone(v: number): void {
+    this.settings.tone = clamp(v, 0, 1);
+    if (!this.ctx) return;
+    this.shelf.gain.value = -12 + 14 * this.settings.tone;
+    this.dip.gain.value = -5 + 6 * this.settings.tone;
+  }
+
+  private async loadBank(url: string, shortLen: [number, number], longLen: [number, number]): Promise<Bank | null> {
     try {
       const res = await fetch(url);
       if (!res.ok) return null;
       const buf = await this.ctx!.decodeAudioData(await res.arrayBuffer());
-      return { buf, short: extractGrains(buf, shortLen, 16), long: extractGrains(buf, longLen, 10) };
+      return { buf, short: extractRuns(buf, ...shortLen, 16), long: extractRuns(buf, ...longLen, 10) };
     } catch {
       return null; // synthesis still covers every voice
     }
@@ -84,29 +127,21 @@ export class AudioEngine {
   private buildLayers(): void {
     const ctx = this.ctx!;
     const loopNoise = () => { const s = ctx.createBufferSource(); s.buffer = this.noise; s.loop = true; s.start(); return s; };
-    // Rubbing / friction: band-passed noise, brighter and grittier on the shell.
+    // Rubbing: a soft drag; on the shell, scratching grains are laid over it (see continuous).
     {
-      const filter = ctx.createBiquadFilter(); filter.type = 'bandpass'; filter.Q.value = 0.9; filter.frequency.value = 900;
+      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.Q.value = 0.4; filter.frequency.value = 500;
       const gain = ctx.createGain(); gain.gain.value = 0;
       const pan = ctx.createStereoPanner();
       loopNoise().connect(filter); filter.connect(gain); gain.connect(pan); pan.connect(this.bus);
       this.rub = { gain, filter, pan };
     }
-    // Wet bed while compressing gel-like fillers (squelch recording once loaded, noise until then).
+    // Squeezing: the core shifting (low, soft); wet cores add the squelch recording, see wetLoop.
     {
-      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 700; filter.Q.value = 2.5;
+      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 300; filter.Q.value = 0.5;
       const gain = ctx.createGain(); gain.gain.value = 0;
-      const n = loopNoise(); n.connect(filter);
-      filter.connect(gain); gain.connect(this.bus);
-      this.bed = { gain, filter, src: null };
-    }
-    // Stretch creak: a rough low tone through a resonant band-pass.
-    {
-      const osc = ctx.createOscillator(); osc.type = 'sawtooth'; osc.frequency.value = 110;
-      const filter = ctx.createBiquadFilter(); filter.type = 'bandpass'; filter.frequency.value = 650; filter.Q.value = 5;
-      const gain = ctx.createGain(); gain.gain.value = 0;
-      osc.connect(filter); filter.connect(gain); gain.connect(this.bus); osc.start();
-      this.creak = { gain, osc, filter };
+      const wet = ctx.createGain(); wet.gain.value = 0;
+      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus); wet.connect(this.bus);
+      this.bed = { gain, filter, wet };
     }
     // Rebound air: the filler breathing back in.
     {
@@ -116,17 +151,50 @@ export class AudioEngine {
       this.air = { gain, filter };
     }
     {
-      const filter = ctx.createBiquadFilter(); filter.type = 'bandpass'; filter.frequency.value = 800; filter.Q.value = 1.6;
+      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 600; filter.Q.value = 0.6;
       const gain = ctx.createGain(); gain.gain.value = 0;
       loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus);
       this.flow = { gain, filter };
     }
     {
-      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 260; filter.Q.value = 5;
+      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 220; filter.Q.value = 1;
       const gain = ctx.createGain(); gain.gain.value = 0;
       loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus);
       this.slosh = { gain, filter };
     }
+  }
+
+  /** The squelch recording, slowed to the size of a hand and dulled, runs silently until something wet is squeezed. */
+  private wetLoop(): void {
+    if (!this.squelch) return;
+    const ctx = this.ctx!, s = ctx.createBufferSource(), f = ctx.createBiquadFilter();
+    s.buffer = this.squelch.buf; s.loop = true; s.playbackRate.value = 0.48;
+    f.type = 'lowpass'; f.frequency.value = 1300; f.Q.value = 0.5;
+    s.connect(f); f.connect(this.bed.wet); s.start();
+  }
+
+  /** Queues the grains the toy on the table will need. */
+  private prepare(v: VoiceCtx): void {
+    this.prepared = v;
+    const want = (k: GrainKind, voice: string) => { if (!this.grains.has(k + voice) && !this.todo.some((t) => t[0] === k && t[1] === voice)) this.todo.push([k, voice]); };
+    const shells = [...new Set((v.layers?.length ? v.layers.map((l) => l.shell) : []) as string[])].reverse();
+    for (const sh of shells) for (const k of ['snap', 'run', 'plate', 'peel', 'chip', 'rub'] as const) want(k, sh);
+    want('soft', 'glaze'); want('wet', v.filler); want('rip', v.filler); want('skin', v.filler);
+    for (const f of new Set(v.fillings ?? [])) for (const k of ['skin', 'gush', 'wet'] as const) want(k, f);
+    if (v.fillings?.includes('grain')) want('chip', 'biscuit');
+  }
+
+  private bank(kind: GrainKind, voice: string): AudioBuffer[] {
+    const key = kind + voice, have = this.grains.get(key);
+    if (have) return have;
+    const ctx = this.ctx!, spec = GRAINS[kind], sr = ctx.sampleRate;
+    const made = Array.from({ length: spec.n }, (_, i) => {
+      const d = spec.make(sr, voice, i / Math.max(1, spec.n - 1)), b = ctx.createBuffer(1, d.length, sr);
+      b.getChannelData(0).set(d);
+      return b;
+    });
+    this.grains.set(key, made);
+    return made;
   }
 
   /** Voice context for the current toy. */
@@ -149,6 +217,14 @@ export class AudioEngine {
     // Map physics time to audio time so events keep their spacing even when steps run in bursts.
     let when = this.anchorA + (w.time - this.anchorP);
     if (when < now + 0.004 || when > now + 0.09) { this.anchorA = now + 0.02; this.anchorP = w.time; when = now + 0.02; }
+    this.schedule(w, vctx, when);
+  }
+
+  /** Schedules one physics step's sounds at `when` (audio clock). Also used to render scenes offline. */
+  schedule(w: AudioFeed, vctx: VoiceCtx, when: number): void {
+    if (this.prepared !== vctx) this.prepare(vctx);
+    const next = this.todo.shift();
+    if (next) this.bank(next[0], next[1]);
     const bus = w.bus;
     const plans = this.director.plan(bus.events, bus.count, w.time, vctx, this.panOf);
     for (const p of plans) {
@@ -159,140 +235,123 @@ export class AudioEngine {
   }
 
   private continuous(w: AudioFeed, v: VoiceCtx, when: number): void {
-    const c = w.bus.cont, T = 0.035;
+    const c = w.bus.cont, T = 0.05, force = clamp(c.force, 0, 1), rand = Math.random;
     const shellRub = c.shellContact;
-    const slide = clamp(c.slide * 0.22, 0, 1);
-    const rubGain = slide * (0.25 + clamp(c.force, 0, 1)) * (0.35 + 0.65 * c.area) * 0.3;
-    this.rub.gain.gain.setTargetAtTime(rubGain, when, T);
-    this.rub.filter.frequency.setTargetAtTime(500 + 2600 * shellRub + 900 * slide, when, T);
+    const slide = clamp((c.slide - 0.25) * 0.4, 0, 1);
+    this.rub.gain.gain.setTargetAtTime(slide * (0.3 + 0.7 * force) * (0.35 + 0.65 * c.area) * (0.09 + 0.05 * (1 - shellRub)), when, T);
+    this.rub.filter.frequency.setTargetAtTime(380 + 700 * shellRub * slide + 260 * slide, when, T);
     this.rub.pan.pan.setTargetAtTime(clamp(this.panOf(c.pan, 1, 0), -1, 1), when, 0.05);
-    // Gritty crunch grains while rubbing intact or cracked shell.
-    if (shellRub > 0.25 && slide > 0.15) {
+    // Scratching across the shell: short, irregular catches, closer together the faster the finger goes.
+    if (shellRub > 0.2 && slide > 0.08) {
       this.rubGrainT -= 1 / 60;
       if (this.rubGrainT <= 0) {
-        this.rubGrainT = 0.03 + Math.random() * 0.09 / (0.3 + slide);
-        this.play({ kind: 'crack', gain: 0.12 + 0.25 * slide * shellRub, rate: 1.3 + Math.random() * 0.5, pan: this.panOf(c.pan, 1, 0), bright: 0.8, dur: 0.02, delay: 0, variant: Math.random() }, when, v);
+        this.rubGrainT = 0.05 + (0.16 * rand()) / (0.3 + slide);
+        this.shot('rub', outerVoice(v), when + rand() * 0.012, (0.05 + 0.2 * slide * force) * shellRub, 0.9 + 0.35 * rand(), 0.5, this.panOf(c.pan, 1, 0));
       }
     }
     const wet = clamp(v.wet * 1.2, 0, 1);
     const comp = clamp(c.compression * 9, 0, 1);
-    this.bed.gain.gain.setTargetAtTime(comp * (0.06 + 0.3 * wet) * (0.3 + c.force), when, 0.05);
-    this.bed.filter.frequency.setTargetAtTime(280 + 900 * wet + 500 * comp, when, 0.05);
-    // A sac close to its limit creaks like a stretched skin.
-    const strain = clamp((c.sacLoad - 0.55) / 0.45, 0, 1);
-    const st = Math.max(clamp(c.stretch * 3, 0, 1), strain * 0.7);
-    this.creak.gain.gain.setTargetAtTime(st * 0.05, when, 0.04);
-    this.creak.osc.frequency.setTargetAtTime(80 + 120 * st, when, 0.05);
-    this.air.gain.gain.setTargetAtTime(clamp(c.rebound * 6, 0, 1) * 0.08 * (1 - c.exposure * 0.3), when, 0.08);
+    this.bed.gain.gain.setTargetAtTime(comp * 0.12 * (0.3 + 0.7 * force), when, 0.06);
+    this.bed.filter.frequency.setTargetAtTime(220 + 260 * wet + 200 * comp, when, 0.05);
+    this.bed.wet.gain.setTargetAtTime(this.settings.samples ? comp * wet * 1.6 * (0.3 + 0.7 * force) : 0, when, 0.06);
+    // Something stretched near its limit gives in small catches: a sac about to burst, a pinched core.
+    const st = Math.max(clamp(c.stretch * 3, 0, 1), clamp((c.sacLoad - 0.6) / 0.4, 0, 1) * 0.8);
+    this.creakT -= 1 / 60;
+    if (st > 0.12 && this.creakT <= 0) {
+      this.creakT = 0.12 + (0.3 * rand()) / (0.3 + st);
+      this.shot('rip', v.filler, when + rand() * 0.012, 0.05 + 0.16 * st, 0.75 + 0.3 * rand() + 0.2 * st, 0.3, this.panOf(c.pan, 1, 0));
+    }
+    this.air.gain.gain.setTargetAtTime(clamp(c.rebound * 6, 0, 1) * 0.06 * (1 - c.exposure * 0.3), when, 0.08);
     const out = clamp(c.outflow * 1.4, 0, 1), airy = v.fillings?.[0] === 'air';
-    this.flow.gain.gain.setTargetAtTime(out * (airy ? 0.12 : 0.16), when, 0.04);
-    this.flow.filter.frequency.setTargetAtTime(airy ? 3200 : 420 + 900 * out, when, 0.05);
+    this.flow.gain.gain.setTargetAtTime(out * (airy ? 0.09 : 0.05), when, 0.05);
+    this.flow.filter.frequency.setTargetAtTime(airy ? 1500 : 380 + 500 * out, when, 0.05);
     const sl = clamp(c.slosh * 1.1, 0, 1);
-    this.slosh.gain.gain.setTargetAtTime(sl * 0.22, when, 0.06);
+    this.slosh.gain.gain.setTargetAtTime(sl * 0.16, when, 0.06);
     this.slosh.filter.frequency.setTargetAtTime(180 + 260 * sl, when, 0.06);
   }
 
   private play(p: VoicePlan, t: number, v: VoiceCtx): void {
-    const ctx = this.ctx!;
-    const out = ctx.createStereoPanner();
-    out.pan.value = p.pan;
-    out.connect(this.bus);
-    let end = t;
-    const useSamples = this.settings.samples;
-    const g = (_gain: number) => { const n = ctx.createGain(); n.gain.value = 0; n.connect(out); return n; };
+    const sh = p.voice ?? outerVoice(v), fill = p.voice ?? v.fillings?.[0] ?? 'jam';
+    const { gain: g, rate: r, bright: b, pan } = p;
     switch (p.kind) {
-      case 'crack': {
-        if (useSamples && this.crunch) end = Math.max(end, this.grain(this.crunch, false, p, t, out, 0.8));
-        end = Math.max(end, this.tick(t, p.gain * 0.55, 2600 + 3800 * p.bright * p.rate, 0.008 + p.dur * 0.2, out));
+      case 'crack':
+        this.shot('snap', sh, t, g * 0.8, r, b, pan);
+        this.recorded('crunch', false, p, t, 0.8, 0.75);
         break;
-      }
-      case 'crackle': {
-        const n = 3 + Math.floor(p.variant * 4);
-        for (let i = 0; i < n; i++) end = Math.max(end, this.tick(t + (i / n) * p.dur + Math.random() * 0.004, p.gain * (0.4 + Math.random() * 0.5), 2200 + 4200 * p.bright * p.rate * (0.8 + Math.random() * 0.4), 0.006, out));
-        if (useSamples && this.crunch) end = Math.max(end, this.grain(this.crunch, false, { ...p, gain: p.gain * 0.8 }, t, out, 0.9));
+      case 'crackle':
+        this.shot('run', sh, t, g * 0.75, r, b, pan);
+        this.recorded('crunch', true, p, t, 1.05, 0.66);
         break;
-      }
-      case 'break': {
-        if (useSamples && this.crunch) end = Math.max(end, this.grain(this.crunch, true, p, t, out, 1));
-        else end = Math.max(end, this.burst(t, p.gain * 0.7, 1800 * p.rate, 1.2, 0.06, out));
-        end = Math.max(end, this.thump(t, p.gain * 0.35, 140 * p.rate, 0.06, g));
+      case 'break':
+        this.shot('plate', sh, t, g * 0.8, r, b, pan);
+        this.recorded('crunch', true, p, t + 0.004, 1.1, 0.54);
         break;
-      }
-      case 'peel': {
-        const gn = g(0), f = ctx.createBiquadFilter();
-        f.type = 'bandpass'; f.Q.value = 2;
-        f.frequency.setValueAtTime(2600 * p.rate, t); f.frequency.exponentialRampToValueAtTime(650 * p.rate, t + p.dur);
-        const s = this.noiseSrc(t, p.dur + 0.05); s.connect(f); f.connect(gn);
-        env(gn.gain, t, p.gain * 0.45, 0.01, p.dur);
-        for (let i = 0; i < 3; i++) this.tick(t + Math.random() * p.dur, p.gain * 0.35, 3500, 0.005, out);
-        end = Math.max(end, t + p.dur + 0.06);
+      case 'peel': this.shot('peel', sh, t, g, r, b, pan, p.dur); break;
+      case 'tink': this.shot('chip', sh, t, g, r, b, pan); break;
+      case 'thud': this.shot('soft', 'glaze', t, g, r, b, pan); break;
+      case 'tap': this.shot('chip', sh, t, g * 0.5, r * 0.75, 0.25, pan); this.shot('soft', 'glaze', t, g * 0.5, 1, 0.3, pan); break;
+      case 'puff': this.shot('soft', 'glaze', t, g * 0.7, 0.7 * r, 0.1, pan); break;
+      case 'squish': this.shot('wet', v.filler, t, g, r, b, pan); break;
+      case 'tack': this.shot('rip', v.filler, t, g * 0.6, 1.15 * r, 0.5, pan, 0.12); this.shot('wet', v.filler, t + 0.02, g * 0.8, 1.1 * r, 0.5, pan); break;
+      case 'pop': this.shot('skin', v.filler, t, g * 0.45, clamp(1.3 * r, 0.8, 2.4), 0.45, pan, 0.05); break;
+      case 'burst':
+        // The skin gives way, then what was under pressure comes through the hole.
+        this.shot('skin', fill, t, Math.min(1, g * 1.05), clamp(0.6 + 0.4 * r, 0.7, 1.4), 0.7, pan);
+        this.shot('rip', v.filler, t + 0.012, g * 0.5, 0.9, 0.5, pan);
+        this.shot('gush', fill, t + 0.03, g * 0.8, clamp(0.6 + 0.4 * r, 0.7, 1.4), 0.3 + 0.7 * b, pan);
+        this.recorded('squelch', true, p, t + 0.035, 0.9, 0.5);
         break;
-      }
-      case 'tink': {
-        // Thin plate modes (ratios of a free plate), short decay set by the material ring.
-        const f0 = 2300 * p.rate;
-        for (const [ratio, amp] of [[1, 1], [2.32, 0.55], [4.25, 0.3]]) end = Math.max(end, this.partial(t, f0 * ratio * (0.98 + p.variant * 0.04), p.gain * amp * 0.28, p.dur * (1.2 - ratio * 0.15), g));
-        end = Math.max(end, this.tick(t, p.gain * 0.4, 5000, 0.004, out));
-        break;
-      }
-      case 'thud': end = Math.max(this.thump(t, p.gain * 0.5, 210 * p.rate, 0.05, g), this.burst(t, p.gain * 0.25, 900, 0.8, 0.03, out)); break;
-      case 'tap': end = Math.max(this.tick(t, p.gain * 0.7, 3200 * p.rate, 0.01, out), this.partial(t, 1900 * p.rate, p.gain * 0.12, 0.05, g)); break;
-      case 'puff': end = this.burst(t, p.gain * 0.5, 520 * p.rate, 0.7, 0.07, out); break;
-      case 'squish': {
-        if (useSamples && this.squelch) end = this.grain(this.squelch, p.variant > 0.5, p, t, out, 0.9);
-        else end = this.burst(t, p.gain * 0.5, 420 * p.rate, 3, p.dur, out);
-        break;
-      }
-      case 'tack': {
-        if (useSamples && this.squelch) end = this.grain(this.squelch, false, { ...p, rate: p.rate * 1.25 }, t, out, 0.8);
-        end = Math.max(end, this.tick(t + 0.01, p.gain * 0.4, 1800, 0.006, out));
-        break;
-      }
-      case 'pop': {
-        const o = ctx.createOscillator(), gn = g(0);
-        o.type = 'sine';
-        o.frequency.setValueAtTime(1100 * p.rate, t); o.frequency.exponentialRampToValueAtTime(260 * p.rate, t + p.dur);
-        o.connect(gn); env(gn.gain, t, p.gain * 0.5, 0.002, p.dur);
-        o.start(t); o.stop(t + p.dur + 0.05);
-        end = Math.max(t + p.dur + 0.05, this.tick(t, p.gain * 0.3, 3000, 0.003, out));
-        break;
-      }
-      case 'burst': {
-        // The wall snaps (a low, wide pop), then the filling gives.
-        const o = ctx.createOscillator(), gn = g(0);
-        o.type = 'sine';
-        o.frequency.setValueAtTime(420 * p.rate, t); o.frequency.exponentialRampToValueAtTime(95 * p.rate, t + 0.11);
-        o.connect(gn); env(gn.gain, t, p.gain * 0.7, 0.002, 0.12);
-        o.start(t); o.stop(t + 0.3);
-        end = Math.max(t + 0.3, this.tick(t, p.gain * 0.6, 1500 + 2200 * p.bright, 0.012, out), this.burst(t + 0.012, p.gain * 0.55, 700 * p.rate, 1.2, p.dur, out));
-        if (useSamples && this.squelch) end = Math.max(end, this.grain(this.squelch, true, { ...p, gain: p.gain }, t + 0.015, out, 1.1));
-        break;
-      }
-      case 'ooze': {
-        if (useSamples && this.squelch) end = this.grain(this.squelch, p.dur > 0.1, { ...p, rate: p.rate * 0.85 }, t, out, 0.7);
-        else end = this.burst(t, p.gain * 0.45, 480 * p.rate, 2.6, p.dur, out);
-        break;
-      }
-      case 'splat': {
-        end = Math.max(this.burst(t, p.gain * 0.45, 900 * p.rate, 1.1, p.dur, out), this.thump(t, p.gain * 0.3, 170 * p.rate, 0.035, g));
-        if (useSamples && this.squelch) end = Math.max(end, this.grain(this.squelch, false, { ...p, rate: p.rate * 1.15 }, t, out, 0.55));
-        break;
-      }
-      case 'rattle': {
-        for (let i = 0; i < 3; i++) end = Math.max(end, this.tick(t + i * 0.009 * (0.6 + p.variant), p.gain * 0.5, 3600 * p.rate * (0.85 + 0.15 * i), 0.005, out));
-        end = Math.max(end, this.partial(t, 2100 * p.rate * (0.9 + p.variant * 0.3), p.gain * 0.14, 0.035, g));
-        break;
-      }
-      case 'hiss': end = this.burst(t, p.gain * 0.5, 3400 * p.rate, 0.6, p.dur, out); break;
-      case 'rip': {
-        for (let i = 0; i < 3; i++) end = Math.max(end, this.tick(t + Math.random() * p.dur, p.gain * 0.5, 1300 * p.rate, 0.008, out));
-        end = Math.max(end, this.burst(t, p.gain * 0.3, 600 * p.rate, 1.4, p.dur, out));
-        break;
-      }
-      case 'fwump': end = this.burst(t, p.gain * 0.4, 300 * p.rate, 0.5, p.dur, out); break;
+      case 'ooze': this.shot('wet', fill, t, g * 0.8, r, 0.25 + 0.7 * b, pan); this.recorded('squelch', p.variant > 0.6, p, t, 0.5, 0.5); break;
+      case 'splat': this.shot('soft', 'glaze', t, g * 0.5, 1.1, 0.3, pan); this.shot('wet', fill, t + 0.004, g * 0.8, 1.15 * r, 0.25 + 0.7 * b, pan, 0.12); break;
+      case 'rattle': for (let i = 0; i < 3; i++) this.shot('chip', 'biscuit', t + i * (0.01 + 0.016 * Math.random()), g * (0.6 - 0.15 * i), r * (0.9 + 0.3 * Math.random()), 0.5, pan); break;
+      case 'hiss': this.breath(t, g * 0.4, 1500 * r, p.dur * 1.6, pan); break;
+      case 'rip': this.shot('rip', v.filler, t, g, r, b, pan, p.dur); break;
+      case 'fwump': this.breath(t, g * 0.5, 260 * r, p.dur, pan); break;
     }
-    void v;
+  }
+
+  /** Plays one modelled grain. `bright` opens a low-pass over it, `dur` fades it early. */
+  private shot(kind: GrainKind, voice: string, t: number, gain: number, rate: number, bright: number, pan: number, dur = 0): void {
+    if (gain < 0.004) return;
+    const set = this.bank(kind, voice), buf = set[Math.floor(Math.random() * set.length) % set.length];
+    this.emit(buf, t, 0, Math.min(dur || 9, buf.duration / rate), gain, rate, 700 + 7000 * bright, pan, 0);
+    this.stats.synth++;
+  }
+
+  /** A run cut from a recording, played `slow` times slower than it was made, so an eggshell sounds hand-sized. */
+  private recorded(which: 'crunch' | 'squelch', long: boolean, p: VoicePlan, t: number, level: number, slow: number): void {
+    const bank = this[which];
+    if (!this.settings.samples || !bank) return;
+    const list = long ? bank.long : bank.short;
+    if (!list.length) return;
+    const gr = list[Math.floor(p.variant * list.length) % list.length], rate = clamp(slow * p.rate, 0.3, 1.1);
+    const tone = which === 'crunch' ? fr(p.voice ?? 'sugar').cut : wt(p.voice ?? 'jam').cut;
+    this.emit(bank.buf, t, gr.offset, gr.dur / rate, Math.min(1.2, p.gain * gr.norm * level * 0.7), rate, tone * (0.6 + 0.5 * p.bright), p.pan, 0.002);
+    this.stats.grains++;
+  }
+
+  private emit(buf: AudioBuffer, t: number, offset: number, seconds: number, gain: number, rate: number, cut: number, pan: number, attack: number): void {
+    const ctx = this.ctx!, s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), n = ctx.createGain(), out = ctx.createStereoPanner();
+    s.buffer = buf; s.playbackRate.value = rate;
+    f.type = 'lowpass'; f.frequency.value = clamp(cut, 200, 16000); f.Q.value = 0.3;
+    out.pan.value = pan;
+    s.connect(f); f.connect(n); n.connect(out); out.connect(this.bus);
+    const end = t + seconds, fade = Math.min(0.05, seconds * 0.3);
+    if (attack > 0) { n.gain.setValueAtTime(0, t); n.gain.linearRampToValueAtTime(gain, t + attack); } else n.gain.setValueAtTime(gain, t);
+    n.gain.setValueAtTime(gain, end - fade); n.gain.linearRampToValueAtTime(0, end);
+    s.start(t, offset); s.stop(end + 0.01);
     this.track(out, end);
+  }
+
+  /** Air moving: a soft low-passed breath. */
+  private breath(t: number, gain: number, freq: number, dur: number, pan: number): void {
+    const ctx = this.ctx!, s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), n = ctx.createGain(), out = ctx.createStereoPanner();
+    s.buffer = this.noise; s.start(t, Math.random() * 1.2, dur + 0.05);
+    f.type = 'lowpass'; f.frequency.value = clamp(freq, 80, 4000); f.Q.value = 0.4; out.pan.value = pan;
+    s.connect(f); f.connect(n); n.connect(out); out.connect(this.bus);
+    n.gain.setValueAtTime(0, t); n.gain.linearRampToValueAtTime(gain, t + dur * 0.25); n.gain.linearRampToValueAtTime(0, t + dur);
+    this.stats.synth++;
+    this.track(out, t + dur);
   }
 
   private track(node: AudioNode, end: number): void {
@@ -303,85 +362,11 @@ export class AudioEngine {
     window.setTimeout(() => { this.stats.active--; node.disconnect(); }, Math.max(0, (end - ctx.currentTime) * 1000) + 120);
   }
 
-  private grain(bank: Bank, long: boolean, p: VoicePlan, t: number, out: AudioNode, level: number): number {
-    const ctx = this.ctx!, list = long ? bank.long : bank.short;
-    if (!list.length) return t;
-    const gr = list[Math.floor(p.variant * list.length) % list.length];
-    const s = ctx.createBufferSource();
-    s.buffer = bank.buf; s.playbackRate.value = p.rate;
-    const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 1800 + 15000 * p.bright;
-    const gn = ctx.createGain(); gn.gain.value = 0;
-    s.connect(f); f.connect(gn); gn.connect(out);
-    const dur = gr.dur / p.rate;
-    env(gn.gain, t, Math.min(1.4, p.gain * gr.norm * level * 0.5), 0.0015, dur);
-    s.start(t, gr.offset, gr.dur + 0.01);
-    s.stop(t + dur + 0.04);
-    this.stats.grains++;
-    return t + dur + 0.04;
-  }
-
-  private noiseSrc(t: number, dur: number): AudioBufferSourceNode {
-    const s = this.ctx!.createBufferSource();
-    s.buffer = this.noise;
-    s.start(t, Math.random() * 1.5, dur + 0.02);
-    s.stop(t + dur + 0.04);
-    return s;
-  }
-
-  /** Very short band-passed click: the elementary crack. */
-  private tick(t: number, gain: number, freq: number, dur: number, out: AudioNode): number {
-    const ctx = this.ctx!;
-    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = clamp(freq, 200, 16000); f.Q.value = 1.4;
-    const gn = ctx.createGain(); gn.gain.value = 0;
-    this.noiseSrc(t, dur + 0.01).connect(f); f.connect(gn); gn.connect(out);
-    env(gn.gain, t, gain, 0.0008, dur);
-    this.stats.synth++;
-    return t + dur + 0.03;
-  }
-
-  private burst(t: number, gain: number, freq: number, q: number, dur: number, out: AudioNode): number {
-    const ctx = this.ctx!;
-    const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = clamp(freq, 60, 12000); f.Q.value = q;
-    const gn = ctx.createGain(); gn.gain.value = 0;
-    this.noiseSrc(t, dur + 0.02).connect(f); f.connect(gn); gn.connect(out);
-    env(gn.gain, t, gain, 0.004, dur);
-    this.stats.synth++;
-    return t + dur + 0.05;
-  }
-
-  private partial(t: number, freq: number, gain: number, decay: number, g: (x: number) => GainNode): number {
-    const ctx = this.ctx!, o = ctx.createOscillator(), gn = g(0);
-    o.type = 'sine'; o.frequency.value = clamp(freq, 40, 18000);
-    o.connect(gn);
-    gn.gain.setValueAtTime(0, t);
-    gn.gain.linearRampToValueAtTime(gain, t + 0.0015);
-    gn.gain.setTargetAtTime(0, t + 0.0015, Math.max(0.005, decay / 3));
-    o.start(t); o.stop(t + decay * 1.6 + 0.02);
-    this.stats.synth++;
-    return t + decay * 1.6 + 0.02;
-  }
-
-  private thump(t: number, gain: number, freq: number, dur: number, g: (x: number) => GainNode): number {
-    const ctx = this.ctx!, o = ctx.createOscillator(), gn = g(0);
-    o.type = 'sine';
-    o.frequency.setValueAtTime(freq * 1.6, t); o.frequency.exponentialRampToValueAtTime(freq, t + dur * 0.5);
-    o.connect(gn); env(gn.gain, t, gain, 0.003, dur);
-    o.start(t); o.stop(t + dur + 0.05);
-    this.stats.synth++;
-    return t + dur + 0.05;
-  }
-
   suspend(): void { void this.ctx?.suspend(); }
   resume(): void { void this.ctx?.resume(); }
 }
 
-/** Click-free envelope: ramp up from silence, hold, then exponential tail to silence. */
-function env(p: AudioParam, t: number, peak: number, attack: number, dur: number): void {
-  p.cancelScheduledValues(t);
-  p.setValueAtTime(0, t);
-  p.linearRampToValueAtTime(Math.max(0, peak), t + attack);
-  p.setTargetAtTime(0, t + attack + dur * 0.35, Math.max(0.003, dur * 0.3));
-}
+function outerVoice(v: VoiceCtx): string { return v.layers?.length ? v.layers[v.layers.length - 1].shell : v.shell; }
 
 function whiteNoise(ctx: BaseAudioContext, seconds: number): AudioBuffer {
   const b = ctx.createBuffer(1, Math.floor(ctx.sampleRate * seconds), ctx.sampleRate);
@@ -400,30 +385,27 @@ function roomIR(ctx: BaseAudioContext, seconds: number): AudioBuffer {
   return b;
 }
 
-/** Onset-based grain picking: the loudest transients, each normalized to equal peak level. */
-export function extractGrains(buf: AudioBuffer, len: number, count: number): Grain[] {
-  const d = buf.getChannelData(0), sr = buf.sampleRate;
-  const win = Math.max(1, Math.round(0.003 * sr));
-  const nw = Math.floor(d.length / win);
-  const envl = new Float32Array(nw);
-  for (let w = 0; w < nw; w++) { let m = 0; for (let i = w * win; i < (w + 1) * win; i++) m = Math.max(m, Math.abs(d[i])); envl[w] = m; }
-  let gmax = 0; for (const v of envl) gmax = Math.max(gmax, v);
+/**
+ * Cuts whole runs of a recording: from an onset until it has died away (or `max` seconds), loudest first, each with the
+ * gain that brings it to a common peak. Cutting by what happens, not by a fixed length, keeps the natural rhythm.
+ */
+export function extractRuns(buf: Pick<AudioBuffer, 'getChannelData' | 'sampleRate'>, min: number, max: number, count: number): Grain[] {
+  const d = buf.getChannelData(0), sr = buf.sampleRate, win = Math.max(1, Math.round(0.004 * sr)), nw = Math.floor(d.length / win);
+  const e = new Float32Array(nw);
+  let top = 0;
+  for (let w = 0; w < nw; w++) { let m = 0; for (let i = w * win; i < (w + 1) * win; i++) m = Math.max(m, Math.abs(d[i])); e[w] = m; top = Math.max(top, m); }
   const cand: { w: number; v: number }[] = [];
-  for (let w = 2; w < nw - 2; w++) {
-    const v = envl[w];
-    // Onset: a sharp rise over the previous windows.
-    if (v > gmax * 0.18 && v >= envl[w - 1] && v >= envl[w + 1] && v > envl[w - 2] * 1.6) cand.push({ w, v });
-  }
+  for (let w = 3; w < nw - 1; w++) if (e[w] > top * 0.12 && e[w] >= e[w + 1] * 0.9 && e[w] > 2 * Math.max(e[w - 2], e[w - 3])) cand.push({ w, v: e[w] });
   cand.sort((a, b) => b.v - a.v);
-  const out: Grain[] = [];
-  const minGap = Math.round((len * 0.8 * sr) / win);
-  const taken: number[] = [];
+  const out: Grain[] = [], used: [number, number][] = [], step = win / sr, quiet = Math.round(0.05 / step);
   for (const c of cand) {
-    if (taken.some((t) => Math.abs(t - c.w) < minGap)) continue;
-    taken.push(c.w);
-    const offset = Math.max(0, (c.w * win) / sr - 0.003);
-    if (offset + len > buf.duration) continue;
-    out.push({ offset, dur: len, norm: Math.min(4, 0.9 / Math.max(0.05, c.v)) });
+    const from = c.w - 1;
+    let last = c.w, peak = c.v;
+    for (let w = c.w; w < nw && (w - from) * step < max && w - last < quiet; w++) { peak = Math.max(peak, e[w]); if (e[w] > peak * 0.09) last = w; }
+    const to = Math.min(nw, Math.max(last + 3, from + Math.ceil(min / step)));
+    if (used.some(([a, b]) => from < b && to > a)) continue;
+    used.push([from, to]);
+    out.push({ offset: from * step, dur: Math.min(max, (to - from) * step), norm: Math.min(5, 0.9 / Math.max(0.05, peak)) });
     if (out.length >= count) break;
   }
   return out;

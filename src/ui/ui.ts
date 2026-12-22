@@ -11,10 +11,9 @@ import { moldPanel, newMoldUi, sculptAt, type MoldCtx } from './moldpanel';
 import { corePanel } from './corepanel';
 import { fillPanel, newFillUi, placeSac, type FillCtx } from './fillpanel';
 import { History } from '../game/history';
+import { COVERAGE, FACES, PARTICLES, PATTERNS } from '../game/choices';
+import { options, pictured } from './pictures';
 
-
-const FACES: [FaceKind, string][] = [['none', '无'], ['smile', '微笑'], ['cat', '猫咪'], ['sleepy', '困困'], ['wink', '眨眼'], ['blush', '腮红']];
-const PATTERNS: [string, string][] = [['none', '模具默认'], ['layers', '条纹'], ['rainbow', '彩虹'], ['grid', '格子'], ['seeds', '籽点'], ['galaxy', '星空'], ['icing', '糖霜'], ['caramel', '焦糖淋面'], ['peach', '蜜桃渐变'], ['macaron', '夹心']];
 const FILLER_SLIDERS: ['soft' | 'elastic' | 'viscous' | 'rebound' | 'density', string, string][] = [['soft', '软硬', '越高越软，按得越深'], ['elastic', '弹性', '越高回弹越有力'], ['viscous', '黏滞', '越高越慢、越黏'], ['rebound', '回弹速度', '越高越快恢复原形'], ['density', '密度', '越高越重、越沉']];
 const SHELL_SLIDERS: ['hardness' | 'thickness' | 'brittle' | 'tough' | 'adhesion', string, string][] = [['hardness', '硬度', '越硬越脆响、越难压'], ['thickness', '厚度', '越厚越结实、声音越低'], ['brittle', '脆性', '越脆裂纹走得越快'], ['tough', '韧性', '越韧越不容易碎'], ['adhesion', '附着力', '越高碎片越难剥落']];
 
@@ -56,6 +55,7 @@ export class UI {
     app.hooks.step = (w, dt) => this.onStep(dt, w.bus.events, w.bus.count);
     this.app.audio.setVolume(Number(localStorage.getItem('crackle.volume') ?? 0.85), localStorage.getItem('crackle.muted') === '1');
     this.app.audio.settings.samples = localStorage.getItem('crackle.samples') !== '0';
+    this.app.audio.setTone(Number(localStorage.getItem('crackle.tone') ?? 0.5));
   }
 
   async init(): Promise<void> {
@@ -225,9 +225,13 @@ export class UI {
   private diy(): void {
     const panel = h('div', { class: 'panel-body' });
     const tabs = h('nav', { class: 'steps', 'aria-label': 'DIY 步骤' });
+    let page = '';
     const render = () => {
       tabs.replaceChildren(...DIY_STEPS.map((s, i) => h('button', { class: 'step' + (s === this.diyStep ? ' on' : ''), onclick: () => { this.diyStep = s; render(); this.preview(true); } }, h('b', null, String(i + 1)), DIY_NAMES[s])));
       panel.replaceChildren(this.diyPanel(render));
+      // A new step or tab starts at its top; an edit within one keeps its place.
+      const now = this.diyStep + (this.diyStep === 'mold' ? this.moldUi.tab : '');
+      if (now !== page) { page = now; panel.scrollTop = 0; }
       const filling = this.diyStep === 'filling';
       // Every step change is followed by a reload, which draws the toy anew: no extra redraw here.
       this.app.setXray(filling && this.fillUi.xray, false);
@@ -305,12 +309,12 @@ export class UI {
       case 'filling': return h('div', null, fillPanel(this.fillCtx(rerender), this.fillUi, this.fillNotes), this.next(rerender));
       case 'decor': return h('div', null,
         h('p', { class: 'lead' }, '装饰会嵌进填充物里，跟着软体一起变形；气泡挤压到一定程度会被挤破。'),
-        ...([['glitter', '亮片'], ['stars', '星星'], ['beads', '泡沫珠'], ['bubbles', '气泡'], ['chips', '碎粒'], ['fruit', '果粒']] as const).map(([k, label]) => slider(label, r.decor[k], (v) => { r.decor[k] = v; changed(); })),
+        ...PARTICLES.map(([k, label]) => pictured('decor', k, slider(label, r.decor[k], (v) => { r.decor[k] = v; changed(); }))),
         slider('颗粒大小', r.decor.particleSize, (v) => { r.decor.particleSize = v; changed(); }),
         h('h3', null, '表情'),
-        h('div', { class: 'chips' }, ...FACES.map(([k, label]) => h('button', { class: 'chip' + (r.decor.face === k ? ' on' : ''), onclick: () => { r.decor.face = k; rerender(); changed(); } }, label))),
+        options('face', FACES.map(([id, name]) => ({ id, name, on: r.decor.face === id })), (id) => { r.decor.face = id as FaceKind; rerender(); changed(); }),
         h('h3', null, '脆壳花纹'),
-        h('div', { class: 'chips' }, ...PATTERNS.map(([k, label]) => h('button', { class: 'chip' + (r.decor.pattern === k ? ' on' : ''), onclick: () => { r.decor.pattern = k; rerender(); changed(); } }, label))),
+        options('pattern', PATTERNS.map(([id, name]) => ({ id, name, on: r.decor.pattern === id })), (id) => { r.decor.pattern = id; rerender(); changed(); }),
         this.next(rerender));
       case 'demold': return h('div', null,
         h('p', { class: 'lead' }, '填充已经定型。脱模后它会自己在垫子上坐稳，你可以先感受一下没有壳的手感。'),
@@ -326,9 +330,9 @@ export class UI {
         h('p', { class: 'lead' }, '给它裹脆壳，可以一层一层往外裹。每层有自己的裂纹网络：外层碎了，里层不一定碎。'),
         layers,
         !sl ? h('p', { class: 'lead' }, '现在没有壳：软软的直接捏。点「外面再裹一层」开始裹壳，或打开笔刷只涂一部分。') : h('div', null,
-          h('div', { class: 'chips' }, ...SHELL_TYPES.map((t) => h('button', { class: 'chip' + (t === sl.type ? ' on' : ''), onclick: () => { sl.type = t as ShellType; rerender(); changed(); } }, SHELLS[t as ShellType].name))),
-          h('div', { class: 'seg' }, ...([['full', '整体浸裹'], ['top', '只裹上半'], ['bottom', '只裹下半'], ['painted', '笔刷涂抹']] as const).map(([k, label]) =>
-            h('button', { class: sl.coverage === k ? 'on' : '', onclick: () => { sl.coverage = k; if (k === 'painted') this.brush.on = true; rerender(); changed(); } }, label))),
+          options('shell', SHELL_TYPES.map((id) => ({ id, name: SHELLS[id].name, on: id === sl.type })), (id) => { sl.type = id as ShellType; rerender(); changed(); }),
+          h('h3', null, '裹在哪里'),
+          options('cover', COVERAGE.map(([id, name]) => ({ id, name, on: sl.coverage === id })), (id) => { sl.coverage = id as ShellLayer['coverage']; if (id === 'painted') this.brush.on = true; rerender(); changed(); }, 'four'),
           sl.coverage === 'top' || sl.coverage === 'bottom' ? slider('覆盖高度', sl.cover, (v) => { sl.cover = v; changed(); }) : null,
           color('壳色', sl.color, (v) => { sl.color = v; changed(); }),
           ...SHELL_SLIDERS.map(([k, label, tip]) => slider(label, sl.sliders[k], (v) => { sl.sliders[k] = v; changed(); }, tip)),
@@ -510,6 +514,8 @@ export class UI {
       toggleRow('显示帧率与物理耗时', this.settings.showFps, (v) => { this.settings.showFps = v; save(); }),
       h('h3', null, '声音'),
       slider('音量', a.settings.volume, (v) => { a.setVolume(v); localStorage.setItem('crackle.volume', String(v)); }),
+      slider('音色', a.settings.tone, (v) => { a.setTone(v); localStorage.setItem('crackle.tone', String(v)); }, '往左更柔和、更闷，往右更清脆、更亮'),
+      h('p', { class: 'small' }, '音色：往左更柔和，往右更清脆。觉得刺耳就往左拉。'),
       toggleRow('静音', a.settings.muted, (v) => { a.setVolume(a.settings.volume, v); localStorage.setItem('crackle.muted', v ? '1' : '0'); }),
       toggleRow('使用真实录音颗粒（CC0）', a.settings.samples, (v) => { a.settings.samples = v; localStorage.setItem('crackle.samples', v ? '1' : '0'); }),
       toggleRow('碎裂时手机震动', this.settings.haptics, (v) => { this.settings.haptics = v; save(); }),

@@ -94,7 +94,7 @@ test('page keeps drawing while the toy is rebuilt (mold switch), worker vs main 
       const idleGapMs = await readGap();
       await resetGap();
       const t0 = Date.now();
-      await page.locator('.mold', { hasText: name }).first().click();
+      await page.locator('.molds .opt', { hasText: name }).first().click();
       // mold() is the toy on screen: built, and drawn once its shaders are ready.
       await page.waitForFunction((m) => window.__crackle.mold() === m && window.__crackle.ready(), id, { timeout: 30_000 });
       const playableMs = Date.now() - t0;

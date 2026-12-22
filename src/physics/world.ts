@@ -409,10 +409,12 @@ export class World {
     const bubbleCount = Math.round(d.bubbles * 70 + (r.filler.type === 'bubble' ? 90 : 0));
     sample(0, bubbleCount, 0.035 + 0.05 * rand(), [1, 1, 1]);
     const ps = 0.6 + d.particleSize * 0.9;
-    sample(1, Math.round(d.beads * 160 + (r.filler.type === 'beads' ? 140 : 0)), 0.04 * ps, hexRGB(r.filler.color2));
-    sample(2, Math.round(d.glitter * 260), 0.022, [1, 0.95, 0.8]);
-    sample(3, Math.round(d.stars * 40), 0.07, [1, 0.86, 0.3]);
-    sample(4, Math.round(d.chips * 60), 0.06, hexRGB(r.filler.color2));
+    // In a core you cannot see into, decorations sit in its skin; scattered through the middle nobody would see them.
+    const skin = this.filler.base.translucency > 0.5 ? 0 : 0.05;
+    sample(1, Math.round(d.beads * 160 + (r.filler.type === 'beads' ? 140 : 0)), 0.04 * ps, hexRGB(r.filler.color2), skin);
+    sample(2, Math.round(d.glitter * 260), 0.03, [1, 0.95, 0.8], skin);
+    sample(3, Math.round(d.stars * 40), 0.07, [1, 0.86, 0.3], skin);
+    sample(4, Math.round(d.chips * 60), 0.06, hexRGB(r.filler.color2), skin);
     sample(5, Math.round(d.fruit * 10), 0.17, [1, 0.42, 0.42], 0.3);
     for (const p of d.placed) {
       // Decorations with a surface normal are surface decor (decor.ts); the rest are embedded in the core.
@@ -442,6 +444,7 @@ export class World {
     for (const c of this.contactors) c.active = false;
     for (const g of this.grabs) g.active = false;
     this.prevDeform = 0;
+    this.keepSurf();
     this.skin();
     this.writeShell();
     this.refreshStats();
@@ -632,7 +635,34 @@ export class World {
     }
   }
 
+  /**
+   * How fast the skin under a contactor really slides along it, over the whole frame. (Contactor.slip averages the
+   * substeps, where nodes pushed out of the finger tremble: it reads 10+ units/s under a finger that rests, and the
+   * rubbing sound made from it was a constant hiss. The solver and the shell keep using slip.)
+   */
+  private slideUnder(c: Contactor, dt: number): number {
+    const x = this.body.x, sn = this.body.surfNodes, P = this.prevSurf, r = c.radius * 1.08;
+    const mx = c.ex - c.sx, my = c.ey - c.sy, mz = c.ez - c.sz;
+    let sum = 0, n = 0;
+    for (let k = 0; k < sn.length; k++) {
+      const o = sn[k] * 3, ux = x[o] - c.cx, uy = x[o + 1] - c.cy, uz = x[o + 2] - c.cz, d = Math.hypot(ux, uy, uz);
+      if (d > r || d < 1e-6) continue;
+      const vx = x[o] - P[k * 3] - mx, vy = x[o + 1] - P[k * 3 + 1] - my, vz = x[o + 2] - P[k * 3 + 2] - mz;
+      const vn = (vx * ux + vy * uy + vz * uz) / d;
+      sum += Math.sqrt(Math.max(0, vx * vx + vy * vy + vz * vz - vn * vn)); n++;
+    }
+    return n ? sum / n / dt : 0;
+  }
+  /** Skin positions at the end of the last frame. */
+  private prevSurf = new Float64Array(0);
+  private keepSurf(): void {
+    const x = this.body.x, sn = this.body.surfNodes;
+    if (this.prevSurf.length !== sn.length * 3) this.prevSurf = new Float64Array(sn.length * 3);
+    for (let k = 0; k < sn.length; k++) for (let j = 0; j < 3; j++) this.prevSurf[k * 3 + j] = x[sn[k] * 3 + j];
+  }
+
   private continuous(dt: number): void {
+    if (this.prevSurf.length !== this.body.surfNodes.length * 3) this.keepSurf();
     const cs = this.bus.cont, body = this.body;
     let pressure = 0, force = 0, area = 0, slide = 0, shellContact = 0, pan = 0, n = 0;
     for (let i = 0; i < this.contactors.length; i++) {
@@ -648,7 +678,7 @@ export class World {
       const f = Math.hypot(c.fx, c.fy, c.fz) / (body.totalMass * 40);
       force = Math.max(force, f);
       area = Math.max(area, Math.min(1, c.area / 6));
-      slide = Math.max(slide, c.slip);
+      slide = Math.max(slide, this.slideUnder(c, dt));
       shellContact = Math.max(shellContact, this.shellNear(c));
       pan += c.cx; n++;
     }
@@ -680,6 +710,7 @@ export class World {
         this.bus.emit('Rebound', this.restCOM[0], this.restCOM[1], this.restCOM[2], Math.min(1, cs.rebound * 8), deform, cs.rebound, 0);
       }
     }
+    this.keepSurf();
     if (cs.slide > 0.4 && area > 0) this.bus.totals.Friction++;
     if (cs.compression > 0.05 && n > 0) this.bus.totals.Compression++;
     if (cs.stretch > 0.05) this.bus.totals.Stretch++;

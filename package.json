@@ -12,7 +12,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "e2e": "playwright test",
-    "icons": "node tools/icons.mjs"
+    "icons": "node tools/icons.mjs",
+    "pictures": "node tools/pictures.mjs"
   },
   "dependencies": {
     "three": "0.187.0"

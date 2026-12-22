@@ -13,7 +13,7 @@ for (let part = 0; part < PARTS; part++) test(`molds build in the worker, render
   for (const m of MOLDS.filter((_, i) => i % PARTS === part)) {
     await page.locator('.steps .step', { hasText: '选模具' }).click();
     const t0 = Date.now();
-    await page.locator('.mold', { hasText: m.name }).first().click();
+    await page.locator('.molds .opt', { hasText: m.name }).first().click();
     await page.waitForFunction((id) => window.__crackle.mold() === id, m.id, { timeout: 30_000 });
     const buildMs = Date.now() - t0;
     // Shell preview needs the shell step; go there so the toy is shown as it will be played.

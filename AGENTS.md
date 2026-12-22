@@ -6,10 +6,10 @@ Browser 3D DIY crunchy-shell squishy. TypeScript + Vite + three.js (WebGL2) + cu
 
 - `src/geometry` — SDF molds → tet mesh / visual surface / shell tiles / embeddings. Built in `src/workers/build.worker.ts`. **Every mold uses the same pipeline; never add per-mold deformation code.**
 - `src/physics` — `softbody.ts` (XPBD, viscoelastic/plastic rest state, hold springs), `shell.ts` (stress-driven bond fracture), `fragments.ts` (rigid pieces), `structure.ts` (materials per tet, sacs), `fluid.ts` (sac pressure, burst, spilled particles), `tools.ts` (force-controlled finger / squeeze / pinch), `world.ts` (one toy on the table, fixed step), `events.ts` (event bus), `materials.ts` (filler + shell parameters, slider mapping), `core.ts` (owns World + tools, runs in `src/workers/physics.worker.ts`), `protocol.ts` (messages, packed snapshot layout), `toystate.ts` (what rendering reads), `raycast.ts`.
-- `src/audio` — `director.ts` (pure: events → voice plans, unit-tested), `engine.ts` (Web Audio).
+- `src/audio` — `director.ts` (pure: events → voice plans, unit-tested), `grains.ts` (pure DSP: modelled fracture, tear and wet grains, unit-tested; no oscillators or sweeps, they made the first version sound like whistles), `engine.ts` (Web Audio).
 - `src/render` — `stage.ts` (renderer, lights, bench, camera, adaptive resolution), `toyview.ts` (draws the world), `fluidview.ts` + `fluidsurface.ts` (sacs and spilled filling), `sss.ts`, `patterns.ts`.
 - `src/game` — `physics.ts` (`PhysicsClient` talks to the core; `ToyMirror` is the main-thread copy of the toy that view, audio, HUD and picking read), `loop.ts` (fixed 1/60, ≤3 steps per frame, drops the rest; one batch in flight to the core), `input.ts` (Pointer Events, gestures, virtual pressure), `quality.ts` (GPU-aware default quality), `recipe.ts`, `diy.ts`, `assets.ts`.
-- `src/ui/ui.ts` — hash-routed screens; `moldpanel.ts` / `corepanel.ts` / `fillpanel.ts` — DIY step panels; `src/store/saves.ts` — IndexedDB, import/export, share links.
+- `src/ui/ui.ts` — hash-routed screens; `moldpanel.ts` / `corepanel.ts` / `fillpanel.ts` — DIY step panels; `pictures.ts` — option cards with pictures (sheets in `src/assets/pictures`, made by `tools/pictures.ts`); `src/game/choices.ts` — faces, patterns, decorations, coverage, one-tap fillings; `src/store/saves.ts` — IndexedDB, import/export, share links.
 
 ## Rules
 
@@ -27,11 +27,12 @@ Browser 3D DIY crunchy-shell squishy. TypeScript + Vite + three.js (WebGL2) + cu
 ```powershell
 npm run dev          # 127.0.0.1:5183
 npm run typecheck
-npm test             # Vitest, ~1 min (physics, fluid, audio director, default quality, geometry, all 33 molds, DIY 2.0). Files run in parallel: split a file that takes over ~50 s (molds-1..4 share moldcheck.ts)
+npm test             # Vitest, ~1 min (physics, fluid, audio director and grains, option pictures, default quality, geometry, all 33 molds, DIY 2.0). Files run in parallel: split a file that takes over ~50 s (molds-1..4 share moldcheck.ts)
 npm run build
 npm run e2e          # Playwright on installed Chrome against `vite preview` (127.0.0.1:4183); results in e2e/results
 npx playwright test e2e/perf.spec.ts --project=desktop   # perf capture only; run it alone, nothing else on the machine
 # Functional e2e files may run side by side against one `npm run preview` if each gets its own --output=e2e/.out/<name>
+npm run pictures     # remake the DIY option pictures (~1.5 min; needs Chrome). Run it after adding an option or changing how one looks; tests/pictures.test.ts fails if an option has no picture. `npm run pictures -- shell filling` remakes only those groups
 npm run icons        # regenerate PNG icons from tools/icons.mjs
 ```
 

@@ -1,0 +1,170 @@
+{
+ "core": {
+  "cols": 8,
+  "ids": [
+   "foam",
+   "silicone",
+   "jelly",
+   "clay",
+   "gel",
+   "beads",
+   "bubble",
+   "cream",
+   "clear",
+   "fastfoam",
+   "densefoam",
+   "crystal",
+   "rubber",
+   "cotton",
+   "air",
+   "liquid"
+  ]
+ },
+ "cover": {
+  "cols": 4,
+  "ids": [
+   "full",
+   "top",
+   "bottom",
+   "painted"
+  ]
+ },
+ "decor": {
+  "cols": 6,
+  "ids": [
+   "glitter",
+   "stars",
+   "beads",
+   "bubbles",
+   "chips",
+   "fruit"
+  ]
+ },
+ "face": {
+  "cols": 6,
+  "ids": [
+   "none",
+   "smile",
+   "cat",
+   "sleepy",
+   "wink",
+   "blush"
+  ]
+ },
+ "filling": {
+  "cols": 8,
+  "ids": [
+   "jam",
+   "blueberry",
+   "honey",
+   "chocosauce",
+   "caramelsauce",
+   "milk",
+   "syrup",
+   "clearliquid",
+   "galaxyliquid",
+   "creamfill",
+   "custard",
+   "gelfill",
+   "slime",
+   "jellyfill",
+   "cheese",
+   "mallow",
+   "beadsfill",
+   "foambeads",
+   "crystalgrain",
+   "sprinkles",
+   "microbubbles",
+   "glitterfill",
+   "starbits",
+   "gummies",
+   "hiddenheart",
+   "hiddenanimal",
+   "rainbowfill",
+   "airpocket"
+  ]
+ },
+ "mold": {
+  "cols": 8,
+  "ids": [
+   "ball",
+   "cube",
+   "strawberry",
+   "peach",
+   "orange",
+   "watermelon",
+   "grape",
+   "lemon",
+   "pudding",
+   "macaron",
+   "donut",
+   "cake",
+   "bread",
+   "icecream",
+   "chocolate",
+   "marshmallow",
+   "dumpling",
+   "bun",
+   "tangyuan",
+   "bear",
+   "paw",
+   "bunny",
+   "kitten",
+   "puppy",
+   "cloud",
+   "heart",
+   "star",
+   "jelly",
+   "crystal",
+   "galaxy",
+   "bubbleball",
+   "gem",
+   "rainbow"
+  ]
+ },
+ "pattern": {
+  "cols": 8,
+  "ids": [
+   "none",
+   "layers",
+   "rainbow",
+   "grid",
+   "seeds",
+   "galaxy",
+   "icing",
+   "caramel",
+   "peach",
+   "macaron"
+  ]
+ },
+ "quick": {
+  "cols": 6,
+  "ids": [
+   "草莓爆浆",
+   "蜂蜜流心",
+   "双层流心",
+   "彩珠炸弹",
+   "隐藏爱心",
+   "两个小囊"
+  ]
+ },
+ "shell": {
+  "cols": 8,
+  "ids": [
+   "sugar",
+   "wax",
+   "glaze",
+   "caramel",
+   "thicksugar",
+   "chocolate",
+   "ice",
+   "plaster",
+   "egg",
+   "biscuit",
+   "ceramic",
+   "crystal",
+   "flex",
+   "rainbow"
+  ]
+ }
+}

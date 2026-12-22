@@ -1,7 +1,8 @@
 // DIY step 1: the mold. Presets, shape edits (size, roundness, pour level, merged / carved shapes, sculpting on the
 // toy itself) and a freehand 2D outline that becomes a thick 3D mold. Every edit changes the recipe's mold spec;
 // the spec is rebuilt by the standard pipeline (build worker), checked, and simulated like any preset.
-import { h, range, slider, toggleRow, seg, select } from './dom';
+import { h, range, slider, toggleRow, seg } from './dom';
+import { options, shapes } from './pictures';
 import { MOLDS, SERIES_NAMES, type Series } from '../geometry/molds';
 import { compileMold, outlineProblem, resampleOutline } from '../geometry/moldspec';
 import { LIMITS, defaultMoldEdit, type Recipe, type MoldPart, type PartShape } from '../game/recipe';
@@ -39,10 +40,9 @@ export function moldPanel(ctx: MoldCtx, ui: MoldUi): HTMLElement {
     const box = h('div', { class: 'molds' });
     for (const series of Object.keys(SERIES_NAMES) as Series[]) {
       box.append(h('h3', null, SERIES_NAMES[series]));
-      box.append(h('div', { class: 'grid' }, ...MOLDS.filter((m) => m.series === series).map((m) =>
-        h('button', { class: 'mold' + (m.id === r.mold ? ' on' : ''), style: `--c1:${m.shell};--c2:${m.filler}`, onclick: () => ctx.pickPreset(m.id) }, h('i', null), m.name))));
+      box.append(options('mold', MOLDS.filter((m) => m.series === series).map((m) => ({ id: m.id, name: m.name, on: m.id === r.mold })), (id) => ctx.pickPreset(id)));
     }
-    body = h('div', null, h('p', { class: 'lead' }, '选一个模具，然后可以在「调整形状」里改大小、拼形状、雕刻，或者在「自己画」里画一个全新的轮廓。每个形状都走同一条物理管线。'), box);
+    body = h('div', null, h('p', { class: 'lead' }, '选一个模具。之后可以在「调整形状」里拼接、雕刻，或者「自己画」一个。'), box);
   } else if (ui.tab === 'shape') body = shapeTab(ctx, ui, r);
   else body = drawTab(ctx, ui, r);
   return h('div', null, tabs, body);
@@ -83,8 +83,8 @@ function partRow(ctx: MoldCtx, p: MoldPart, i: number): HTMLElement {
   const two = p.shape === 'ellipsoid' || p.shape === 'box' || p.shape === 'cylinder' || p.shape === 'capsule' || p.shape === 'torus';
   const three = p.shape === 'ellipsoid' || p.shape === 'box';
   return h('div', { class: 'part' },
+    shapes(SHAPES, '', p.shape, (v) => { set((q) => { q.shape = v; }, 50); ctx.rerender(); }),
     h('div', { class: 'row' },
-      select(SHAPES, p.shape, (v) => { set((q) => { q.shape = v as PartShape; }, 50); ctx.rerender(); }),
       seg([['add', '加上'], ['sub', '挖掉']] as const, p.op, (v) => { set((q) => { q.op = v; }, 50); ctx.rerender(); }),
       h('button', { class: 'chip danger', onclick: () => { ctx.edit((r) => { r.moldEdit.parts.splice(i, 1); }, 50); ctx.rerender(); } }, '删除')),
     range('左右', p.x, -1.2, 1.2, (v) => set((q) => { q.x = v; })),

@@ -100,7 +100,7 @@ export class ToyView {
     } else if (this.xray) {
       fm.transparent = true; fm.opacity = 0.36; fm.depthWrite = false;
     } else if (translucent > 0.5) {
-      fm.transparent = true; fm.opacity = 1 - translucent * 0.45;
+      fm.transparent = true; fm.opacity = 1 - translucent * 0.62;
     }
     applySSS(fm, { amount: 0.2 + translucent * 0.7, tint: new THREE.Color().setRGB(...lin(mix(c1, [1, 0.6, 0.55], 0.35))), wrap: 0.35 + translucent * 0.4, squash: 0.9 - translucent * 0.6 }, true);
 
@@ -142,7 +142,7 @@ export class ToyView {
   }
 
   private buildInclusions(): void {
-    const inc = this.world.inc;
+    const inc = this.world.inc, seen = GFX[this.world.quality].transmission && this.world.filler.base.translucency > 0.5;
     const geos: THREE.BufferGeometry[] = [
       new THREE.SphereGeometry(1, 14, 10),                       // bubble
       new THREE.SphereGeometry(1, 12, 9),                        // bead
@@ -154,10 +154,12 @@ export class ToyView {
       new THREE.SphereGeometry(1, 16, 12),                       // pearl
     ];
     const mats: THREE.Material[] = [
-      new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.02, transparent: true, opacity: 0.32, clearcoat: 1, ior: 1.33, depthWrite: false }),
+      // Seen through a see-through core, so they need some light of their own. (A transmissive core only shows what is
+      // drawn opaque behind it.)
+      new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.02, emissive: 0xffffff, emissiveIntensity: 0.3, transparent: !seen, opacity: seen ? 1 : 0.7, clearcoat: 1, depthWrite: seen }),
       new THREE.MeshPhysicalMaterial({ roughness: 0.3, clearcoat: 0.6 }),
-      new THREE.MeshStandardMaterial({ metalness: 0.9, roughness: 0.18 }),
-      new THREE.MeshStandardMaterial({ metalness: 0.75, roughness: 0.25 }),
+      new THREE.MeshStandardMaterial({ metalness: 0.6, roughness: 0.18, emissive: 0xfff2cc, emissiveIntensity: 2.6 }),
+      new THREE.MeshStandardMaterial({ metalness: 0.4, roughness: 0.25, emissive: 0xffc21a, emissiveIntensity: 2.2 }),
       new THREE.MeshStandardMaterial({ roughness: 0.55 }),
       new THREE.MeshPhysicalMaterial({ roughness: 0.25, clearcoat: 0.8, sheen: 0.3 }),
       new THREE.MeshPhysicalMaterial({ roughness: 0.3, clearcoat: 0.7 }),
@@ -252,20 +254,37 @@ export class ToyView {
       eye(-0.32, sleepy);
       eye(0.32, sleepy || face === 'wink');
       const mouth = new THREE.Group();
-      const mm = new THREE.Mesh(new THREE.TorusGeometry(0.09 * s, 0.016 * s, 6, 20, Math.PI), dark);
-      mm.rotation.z = Math.PI;
-      mouth.add(mm);
+      // A cat's mouth is two small curves side by side.
+      for (const x of face === 'cat' ? [-0.055, 0.055] : [0]) {
+        const mm = new THREE.Mesh(new THREE.TorusGeometry((x ? 0.055 : 0.09) * s, 0.016 * s, 6, 20, Math.PI), dark);
+        mm.rotation.z = Math.PI; mm.position.x = x * s;
+        mouth.add(mm);
+      }
       if (face === 'cat') {
         const nose = new THREE.Mesh(new THREE.SphereGeometry(0.035 * s, 10, 8).scale(1.3, 0.8, 0.5), pink);
         nose.position.y = 0.06 * s; mouth.add(nose);
       }
       add(mouth, nearestFront(0, -0.08), 0.004);
-      if (face === 'blush' || face === 'cat' || face === 'smile') {
+      if (face === 'blush' || face === 'smile') {
+        const big = face === 'blush' ? 1.75 : 1;
         for (const fx of [-0.55, 0.55]) {
           const b = new THREE.Group();
-          b.add(new THREE.Mesh(new THREE.CircleGeometry(0.1 * s, 20).scale(1.3, 0.75, 1), pink));
+          b.add(new THREE.Mesh(new THREE.CircleGeometry(0.1 * big * s, 24).scale(1.3, 0.75, 1), pink));
+          // Bashful: little strokes across big red cheeks.
+          if (face === 'blush') for (const x of [-0.06, 0, 0.06]) {
+            const l = new THREE.Mesh(new THREE.CapsuleGeometry(0.008 * s, 0.07 * s, 3, 6), new THREE.MeshStandardMaterial({ color: 0xe0486a, roughness: 0.6 }));
+            l.position.set(x * s, 0, 0.004); l.rotation.z = -0.35; b.add(l);
+          }
           add(b, nearestFront(fx, -0.08), 0.003);
         }
+      }
+      if (face === 'cat') for (const side of [-1, 1]) {
+        const wh = new THREE.Group();
+        for (const k of [-1, 0, 1]) {
+          const l = new THREE.Mesh(new THREE.CapsuleGeometry(0.009 * s, 0.24 * s, 3, 6), dark);
+          l.position.set(side * 0.03 * s, k * 0.07 * s, 0.01); l.rotation.z = Math.PI / 2 + side * k * 0.22; wh.add(l);
+        }
+        add(wh, nearestFront(side * 0.56, -0.06), 0.006);
       }
     }
     for (const acc of mold.accessories) {
