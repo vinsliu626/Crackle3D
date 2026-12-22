@@ -1,32 +1,27 @@
 // Screens and HUD (plain DOM). Hash routes: #/home #/play #/asmr #/endless #/diy #/collection #/lab #/settings.
 import type { App } from '../app';
-import { FILLERS, SHELLS, FillerType, ShellType } from '../physics/materials';
-import { MOLDS, MOLD_IDS, SERIES_NAMES, getMold, Series } from '../geometry/molds';
-import { Recipe, defaultRecipe, cloneRecipe, newId, FILLER_TYPES, SHELL_TYPES, FaceKind, sanitizeRecipe } from '../game/recipe';
+import { FILLERS, FILLINGS, SHELLS, SHELL_ADV_KEYS, FillerType, ShellType } from '../physics/materials';
+import { MOLD_IDS, getMold } from '../geometry/molds';
+import { Recipe, ShellLayer, LIMITS, defaultRecipe, defaultShell, outerShell, cloneRecipe, newId, FILLER_TYPES, SHELL_TYPES, FaceKind, sanitizeRecipe } from '../game/recipe';
 import { DIY_STEPS, DIY_NAMES, DiyStep, applyMold, previewRecipe } from '../game/diy';
 import { listToys, saveToy, deleteToy, duplicateToy, getMeta, setMeta, exportJSON, importJSON, shareLink, parseShare, clearAll, SavedToy } from '../store/saves';
-import { FingerTool } from '../physics/tools';
 import type { Quality } from '../physics/world';
+import { h, slider, color, select, toggleRow, download } from './dom';
+import { moldPanel, newMoldUi, sculptAt, type MoldCtx } from './moldpanel';
+import { corePanel } from './corepanel';
+import { fillPanel, newFillUi, placeSac, type FillCtx } from './fillpanel';
+import { History } from '../game/history';
 
-type Props = Record<string, unknown> & { class?: string; style?: string };
-function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Props | null = null, ...kids: (Node | string | null | false | undefined)[]): HTMLElementTagNameMap[K] {
-  const el = document.createElement(tag);
-  if (props) for (const [k, v] of Object.entries(props)) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v as EventListener);
-    else if (k === 'class') el.className = String(v);
-    else if (k === 'style') el.setAttribute('style', String(v));
-    else if (k in el && typeof v !== 'string') (el as unknown as Record<string, unknown>)[k] = v;
-    else el.setAttribute(k, String(v));
-  }
-  for (const c of kids) if (c !== null && c !== undefined && c !== false) el.append(c);
-  return el;
-}
 
 const FACES: [FaceKind, string][] = [['none', '无'], ['smile', '微笑'], ['cat', '猫咪'], ['sleepy', '困困'], ['wink', '眨眼'], ['blush', '腮红']];
 const PATTERNS: [string, string][] = [['none', '模具默认'], ['layers', '条纹'], ['rainbow', '彩虹'], ['grid', '格子'], ['seeds', '籽点'], ['galaxy', '星空'], ['icing', '糖霜'], ['caramel', '焦糖淋面'], ['peach', '蜜桃渐变'], ['macaron', '夹心']];
-const FILLER_SLIDERS: [keyof Recipe['filler']['sliders'], string, string][] = [['soft', '软硬', '越高越软，按得越深'], ['elastic', '弹性', '越高回弹越有力'], ['viscous', '黏滞', '越高越慢、越黏'], ['rebound', '回弹速度', '越高越快恢复原形'], ['density', '密度', '越高越重、越沉']];
-const SHELL_SLIDERS: [keyof Recipe['shell']['sliders'], string, string][] = [['hardness', '硬度', '越硬越脆响、越难压'], ['thickness', '厚度', '越厚越结实、声音越低'], ['brittle', '脆性', '越脆裂纹走得越快'], ['tough', '韧性', '越韧越不容易碎'], ['adhesion', '附着力', '越高碎片越难剥落']];
+const FILLER_SLIDERS: ['soft' | 'elastic' | 'viscous' | 'rebound' | 'density', string, string][] = [['soft', '软硬', '越高越软，按得越深'], ['elastic', '弹性', '越高回弹越有力'], ['viscous', '黏滞', '越高越慢、越黏'], ['rebound', '回弹速度', '越高越快恢复原形'], ['density', '密度', '越高越重、越沉']];
+const SHELL_SLIDERS: ['hardness' | 'thickness' | 'brittle' | 'tough' | 'adhesion', string, string][] = [['hardness', '硬度', '越硬越脆响、越难压'], ['thickness', '厚度', '越厚越结实、声音越低'], ['brittle', '脆性', '越脆裂纹走得越快'], ['tough', '韧性', '越韧越不容易碎'], ['adhesion', '附着力', '越高碎片越难剥落']];
+
+const SHELL_ADV: [(typeof SHELL_ADV_KEYS)[number], string, string][] = [
+  ['strength', '断裂强度', '越高要越大的力才会裂'], ['energy', '断裂能', '越高裂纹越难延伸，碎片越大'], ['chip', '碎片大小', '越高崩下来的碎片越大'],
+  ['rough', '表面粗糙', '越高越磨砂、摩擦声越明显'], ['clarity', '透明度', '越高越透'], ['gloss', '光泽', '越高越亮'], ['cure', '固化程度', '没固化好的壳又软又韧，几乎不脆'],
+];
 
 export class UI {
   private screen = '';
@@ -39,6 +34,13 @@ export class UI {
   private toastEl: HTMLElement;
   private draftTimer = 0;
   private reloadTimer = 0;
+  /** DIY undo / redo, and the recipe as of the last recorded step. */
+  private history = new History();
+  private lastState = '';
+  private moldUi = newMoldUi();
+  private fillUi = newFillUi();
+  /** DIY advanced mode: every physical parameter, not just the main sliders. */
+  private diyAdvanced = localStorage.getItem('crackle.diyAdvanced') === '1';
   private readonly coarse = matchMedia('(pointer: coarse)');
   /** Endless mode re-coats once this fraction of the shell has come off and the hands have been away for a moment. */
   private static readonly ENDLESS_EXPOSURE = 0.55;
@@ -79,7 +81,9 @@ export class UI {
     this.app.input.paint = null;
     this.app.input.pinchMode = false;
     this.app.input.squeezeHeld = false;
-    this.app.script = null;
+    this.app.labCancel();
+    // Leaving the DIY filling step: solid again (every other way out of it reloads the toy anyway).
+    if (name !== 'diy') this.app.setXray(false);
     this.root.replaceChildren(this.toastEl);
     document.body.dataset.screen = name;
     this.frame(name);
@@ -113,7 +117,10 @@ export class UI {
 
   private onStep(dt: number, events: { type: string }[], count: number): void {
     if (this.settings.haptics && this.coarse.matches && navigator.vibrate) {
-      for (let i = 0; i < count; i++) if (events[i].type === 'ShellBreak') { navigator.vibrate(8); break; }
+      for (let i = 0; i < count; i++) {
+        if (events[i].type === 'SacBurst') { navigator.vibrate(22); break; }
+        if (events[i].type === 'ShellBreak') { navigator.vibrate(8); break; }
+      }
     }
     if (this.screen === 'endless') {
       const w = this.app.world, c = w.bus.cont;
@@ -182,7 +189,12 @@ export class UI {
       el, frame: () => {
         const w = this.app.world, s = this.app.loop.stats;
         meter.style.transform = `scaleX(${this.app.input.pressure.toFixed(3)})`;
-        const parts = [`裂纹 ${w.shell.brokenCount}`, `碎片 ${w.frags.list.length}`];
+        const parts = [`裂纹 ${w.cracks}`, `碎片 ${w.frags.count}`];
+        if (w.sacs.length) {
+          const whole = w.sacs.filter((q) => !q.burst && !q.merged), burst = w.sacs.length - whole.length;
+          const load = whole.reduce((a, q) => Math.max(a, q.load), 0);
+          parts.push(burst ? `爆浆 ${burst}/${w.sacs.length}` : `夹心压力 ${Math.round(Math.min(1, load) * 100)}%`);
+        }
         if (mode === 'endless') parts.unshift(`第 ${this.endlessCount + 1} 层`);
         if (this.settings.showFps) parts.push(`${s.fps.toFixed(0)} FPS`, `物理 ${s.physMs.toFixed(1)} ms`, `渲染比例 ${this.app.stage.scale.toFixed(2)}`);
         stat.textContent = parts.join(' · ');
@@ -216,32 +228,69 @@ export class UI {
     const render = () => {
       tabs.replaceChildren(...DIY_STEPS.map((s, i) => h('button', { class: 'step' + (s === this.diyStep ? ' on' : ''), onclick: () => { this.diyStep = s; render(); this.preview(true); } }, h('b', null, String(i + 1)), DIY_NAMES[s])));
       panel.replaceChildren(this.diyPanel(render));
-      this.app.input.paint = this.diyStep === 'shell' && this.brush.on ? (x, y, z) => this.paintStroke(x, y, z) : null;
+      const filling = this.diyStep === 'filling';
+      // Every step change is followed by a reload, which draws the toy anew: no extra redraw here.
+      this.app.setXray(filling && this.fillUi.xray, false);
+      const sculpt = this.diyStep === 'mold' && this.moldUi.tab === 'shape' && this.moldUi.sculpt.on;
+      this.app.input.paint = this.diyStep === 'shell' && this.brush.on ? (x, y, z) => this.paintStroke(x, y, z)
+        : filling && this.recipe.fillings.length ? (x, y, z) => placeSac(this.fillCtx(render), this.fillUi, x, y, z)
+        : sculpt ? (x, y, z) => sculptAt(this.moldCtx(render), this.moldUi, this.app.world.asset.bounds, x, y, z) : null;
+      if (!sculpt) this.moldUi.sculpt.last = null;
     };
+    const undo = h('button', { class: 'icon-btn', 'aria-label': '撤销', title: '撤销', onclick: () => this.undoRedo(-1, render) }, '↶');
+    const redo = h('button', { class: 'icon-btn', 'aria-label': '重做', title: '重做', onclick: () => this.undoRedo(1, render) }, '↷');
+    this.undoBar = () => { undo.disabled = !this.history.canUndo; redo.disabled = !this.history.canRedo; };
     const el = h('section', { class: 'diy' },
       h('header', { class: 'topbar' },
         h('button', { class: 'icon-btn', 'aria-label': '返回首页', onclick: () => this.go('#/home') }, '‹'),
         h('div', { class: 'title' }, 'DIY 工作台'),
-        h('button', { class: 'icon-btn', 'aria-label': '新做一个', title: '新做一个', onclick: () => { this.recipe = defaultRecipe('ball'); this.diyStep = 'mold'; render(); this.preview(true); } }, '＋')),
-      h('aside', { class: 'panel' }, tabs, panel));
+        h('div', { class: 'tools' }, undo, redo,
+          h('button', { class: 'icon-btn', 'aria-label': '新做一个', title: '新做一个', onclick: () => { this.recipe = defaultRecipe('ball'); this.diyStep = 'mold'; render(); this.preview(true); } }, '＋'))),
+      h('aside', { class: 'panel' }, tabs, h('div', { class: 'mode-row' },
+        h('button', { class: 'chip mode' + (this.diyAdvanced ? ' on' : ''), 'aria-pressed': String(this.diyAdvanced), title: '高级模式显示每一个物理参数', onclick: (e: Event) => {
+          this.diyAdvanced = !this.diyAdvanced; localStorage.setItem('crackle.diyAdvanced', this.diyAdvanced ? '1' : '0');
+          (e.currentTarget as HTMLElement).classList.toggle('on', this.diyAdvanced); (e.currentTarget as HTMLElement).setAttribute('aria-pressed', String(this.diyAdvanced)); render();
+        } }, '高级模式')), panel));
     this.root.append(el);
-    void this.loadDraft().then(() => { render(); this.preview(true); });
+    let shown = '';
+    this.hud = { el, frame: () => {
+      // Structure notes of the toy on screen (a sac too small or too close to the edge...).
+      const n = this.diyStep === 'filling' ? this.app.world.notes.join('；') : '';
+      if (n !== shown) { shown = n; this.fillNotes.textContent = n; }
+    } };
+    void this.loadDraft().then(() => { this.history.clear(); this.lastState = JSON.stringify(this.recipe); this.undoBar?.(); render(); this.preview(true); });
+  }
+
+  private readonly fillNotes = h('p', { class: 'small warn', role: 'status' });
+  private fillCtx(rerender: () => void): FillCtx {
+    return { ...this.moldCtx(rerender), bounds: () => this.app.world.asset.bounds, setXray: (on) => this.app.setXray(on), advanced: this.diyAdvanced };
   }
 
   private brush = { on: false, size: 0.22, color: '#ff8fa6' };
+  /** Shell layer being edited (index into recipe.shells, innermost 0). */
+  private layerSel = 0;
+  /** Material a brush stroke coats with when the toy has no layer yet (the last layer taken off, or sugar). */
+  private paintType: ShellType = 'sugar';
+
+  private selLayer(): ShellLayer | null {
+    const L = this.recipe.shells;
+    if (!L.length) return null;
+    this.layerSel = Math.min(Math.max(0, this.layerSel), L.length - 1);
+    return L[this.layerSel];
+  }
 
   private paintStroke(x: number, y: number, z: number): void {
-    const s = this.recipe.shell;
-    if (s.strokes.length >= 4000) { this.toast('笔刷次数已满'); return; }
+    let s = this.selLayer();
+    if (!s) { s = { ...defaultShell(this.paintType, this.brush.color), coverage: 'painted' }; this.recipe.shells.push(s); this.layerSel = 0; }
+    if (s.strokes.length >= LIMITS.strokes) { this.toast('笔刷次数已满'); return; }
     s.strokes.push({ x, y, z, r: this.brush.size, color: this.brush.color, amount: 0.6 });
-    if (s.coverage === 'none') s.coverage = 'painted';
     this.preview(false, 120);
   }
 
   /** Applies the working recipe to the simulated toy (debounced) and autosaves the draft. */
   private preview(now: boolean, delay = 220): void {
     clearTimeout(this.reloadTimer);
-    const run = () => void this.app.loadRecipe(previewRecipe(this.recipe, this.diyStep));
+    const run = () => { this.noteChange(); return this.app.loadRecipe(previewRecipe(this.recipe, this.diyStep)).catch((e: Error) => this.toast(`做不出来：${e.message}`)); };
     if (now) run(); else this.reloadTimer = window.setTimeout(run, delay);
     clearTimeout(this.draftTimer);
     this.draftTimer = window.setTimeout(() => void setMeta('draft', { recipe: this.recipe, step: this.diyStep }), 600);
@@ -251,23 +300,9 @@ export class UI {
     const r = this.recipe;
     const changed = () => { r.updated = Date.now(); this.preview(false); };
     switch (this.diyStep) {
-      case 'mold': {
-        const box = h('div', { class: 'molds' });
-        for (const series of Object.keys(SERIES_NAMES) as Series[]) {
-          box.append(h('h3', null, SERIES_NAMES[series]));
-          box.append(h('div', { class: 'grid' }, ...MOLDS.filter((m) => m.series === series).map((m) =>
-            h('button', { class: 'mold' + (m.id === r.mold ? ' on' : ''), style: `--c1:${m.shell};--c2:${m.filler}`, onclick: () => {
-              this.recipe = applyMold(this.recipe, m.id); rerender(); this.preview(true);
-            } }, h('i', null), m.name))));
-        }
-        return h('div', null, h('p', { class: 'lead' }, '选一个模具。每个模具都走同一条物理管线：形状变成四面体软体网格和脆壳碎片拼图。'), box, this.next(rerender));
-      }
-      case 'filler': return h('div', null,
-        h('p', { class: 'lead' }, '倒进模具的填充物。材质和每个滑块都会改变手感、回弹和声音，随时可以按一按试试。'),
-        h('div', { class: 'chips' }, ...FILLER_TYPES.map((t) => h('button', { class: 'chip' + (t === r.filler.type ? ' on' : ''), onclick: () => { r.filler.type = t as FillerType; rerender(); changed(); } }, FILLERS[t as FillerType].name))),
-        h('div', { class: 'colors' }, color('主色', r.filler.color, (v) => { r.filler.color = v; changed(); }), color('混色', r.filler.color2, (v) => { r.filler.color2 = v; changed(); }), slider('混色纹理', r.filler.swirl, (v) => { r.filler.swirl = v; changed(); })),
-        ...FILLER_SLIDERS.map(([k, label, tip]) => slider(label, r.filler.sliders[k], (v) => { r.filler.sliders[k] = v; changed(); }, tip)),
-        this.next(rerender));
+      case 'mold': return h('div', null, moldPanel(this.moldCtx(rerender), this.moldUi), this.next(rerender));
+      case 'filler': return h('div', null, corePanel({ ...this.moldCtx(rerender), bounds: () => this.app.world.asset.bounds, advanced: this.diyAdvanced }), this.next(rerender));
+      case 'filling': return h('div', null, fillPanel(this.fillCtx(rerender), this.fillUi, this.fillNotes), this.next(rerender));
       case 'decor': return h('div', null,
         h('p', { class: 'lead' }, '装饰会嵌进填充物里，跟着软体一起变形；气泡挤压到一定程度会被挤破。'),
         ...([['glitter', '亮片'], ['stars', '星星'], ['beads', '泡沫珠'], ['bubbles', '气泡'], ['chips', '碎粒'], ['fruit', '果粒']] as const).map(([k, label]) => slider(label, r.decor[k], (v) => { r.decor[k] = v; changed(); })),
@@ -281,20 +316,31 @@ export class UI {
         h('p', { class: 'lead' }, '填充已经定型。脱模后它会自己在垫子上坐稳，你可以先感受一下没有壳的手感。'),
         h('button', { class: 'btn primary', onclick: () => { this.app.resetToy(); this.toast('啵——脱模成功'); } }, '脱模'),
         this.next(rerender));
-      case 'shell': return h('div', null,
-        h('p', { class: 'lead' }, '给它裹一层脆壳。壳的厚度、硬度和脆性决定裂纹怎么走、碎片多大、声音多脆。'),
-        h('div', { class: 'chips' }, ...SHELL_TYPES.map((t) => h('button', { class: 'chip' + (t === r.shell.type ? ' on' : ''), onclick: () => { r.shell.type = t as ShellType; rerender(); changed(); } }, SHELLS[t as ShellType].name))),
-        h('div', { class: 'seg' }, ...([['full', '整体浸裹'], ['painted', '笔刷涂抹'], ['none', '不要壳']] as const).map(([k, label]) =>
-          h('button', { class: r.shell.coverage === k ? 'on' : '', onclick: () => { r.shell.coverage = k; if (k === 'painted') this.brush.on = true; rerender(); changed(); } }, label))),
-        color('壳色', r.shell.color, (v) => { r.shell.color = v; changed(); }),
-        ...SHELL_SLIDERS.map(([k, label, tip]) => slider(label, r.shell.sliders[k], (v) => { r.shell.sliders[k] = v; changed(); }, tip)),
+      case 'shell': {
+        const sl = this.selLayer();
+        const layers = h('div', { class: 'row' },
+          ...r.shells.map((L, i) => h('button', { class: 'chip' + (i === this.layerSel ? ' on' : ''), onclick: () => { this.layerSel = i; rerender(); } }, `第${i + 1}层 ${SHELLS[L.type].name}`)),
+          r.shells.length < LIMITS.shells ? h('button', { class: 'chip', onclick: () => { r.shells.push(defaultShell(sl?.type ?? 'sugar', sl?.color ?? '#ff8fa6')); this.layerSel = r.shells.length - 1; rerender(); changed(); } }, '+ 外面再裹一层') : null,
+          sl ? h('button', { class: 'chip danger', onclick: () => { this.paintType = sl.type; r.shells.splice(this.layerSel, 1); rerender(); changed(); } }, '去掉这层') : null);
+        return h('div', null,
+        h('p', { class: 'lead' }, '给它裹脆壳，可以一层一层往外裹。每层有自己的裂纹网络：外层碎了，里层不一定碎。'),
+        layers,
+        !sl ? h('p', { class: 'lead' }, '现在没有壳：软软的直接捏。点「外面再裹一层」开始裹壳，或打开笔刷只涂一部分。') : h('div', null,
+          h('div', { class: 'chips' }, ...SHELL_TYPES.map((t) => h('button', { class: 'chip' + (t === sl.type ? ' on' : ''), onclick: () => { sl.type = t as ShellType; rerender(); changed(); } }, SHELLS[t as ShellType].name))),
+          h('div', { class: 'seg' }, ...([['full', '整体浸裹'], ['top', '只裹上半'], ['bottom', '只裹下半'], ['painted', '笔刷涂抹']] as const).map(([k, label]) =>
+            h('button', { class: sl.coverage === k ? 'on' : '', onclick: () => { sl.coverage = k; if (k === 'painted') this.brush.on = true; rerender(); changed(); } }, label))),
+          sl.coverage === 'top' || sl.coverage === 'bottom' ? slider('覆盖高度', sl.cover, (v) => { sl.cover = v; changed(); }) : null,
+          color('壳色', sl.color, (v) => { sl.color = v; changed(); }),
+          ...SHELL_SLIDERS.map(([k, label, tip]) => slider(label, sl.sliders[k], (v) => { sl.sliders[k] = v; changed(); }, tip)),
+          ...(this.diyAdvanced ? SHELL_ADV.map(([k, label, tip]) => slider(label, sl.sliders[k] ?? (k === 'cure' ? 1 : 0.5), (v) => { sl.sliders[k] = v; changed(); }, tip)) : [])),
         h('h3', null, '笔刷（在捏捏上涂抹，多涂几层会更厚）'),
         h('div', { class: 'row' },
           h('button', { class: 'chip' + (this.brush.on ? ' on' : ''), onclick: () => { this.brush.on = !this.brush.on; rerender(); } }, this.brush.on ? '笔刷开' : '笔刷关'),
-          h('button', { class: 'chip', onclick: () => { r.shell.strokes = []; changed(); this.toast('已清除笔刷'); } }, '清除笔刷')),
+          h('button', { class: 'chip', onclick: () => { if (sl) sl.strokes = []; changed(); this.toast('已清除这层的笔刷'); } }, '清除笔刷')),
         color('笔刷色', this.brush.color, (v) => { this.brush.color = v; }),
         slider('笔刷大小', (this.brush.size - 0.08) / 0.4, (v) => { this.brush.size = 0.08 + v * 0.4; }),
         this.next(rerender));
+      }
       case 'finish': {
         const name = h('input', { class: 'name', maxLength: 24, value: r.name, 'aria-label': '名字', oninput: (e: Event) => { r.name = (e.target as HTMLInputElement).value.replace(/[<>]/g, '') || '我的捏捏'; } });
         return h('div', null,
@@ -307,6 +353,40 @@ export class UI {
             h('button', { class: 'btn', onclick: () => { this.recipe = cloneRecipe(r); this.recipe.id = newId(); this.diyStep = 'mold'; rerender(); this.toast('已复制一份，可以继续改'); } }, '再做一个变体')));
       }
     }
+  }
+
+  private moldCtx(rerender: () => void): MoldCtx {
+    return {
+      recipe: () => this.recipe,
+      pickPreset: (id) => { this.recipe = applyMold(this.recipe, id); rerender(); this.preview(true); },
+      edit: (fn, delay = 220) => { fn(this.recipe); this.recipe.updated = Date.now(); this.preview(delay <= 0, delay); },
+      rerender,
+      toast: (m) => this.toast(m),
+    };
+  }
+
+  /** Records an undo step if the recipe changed since the last one. */
+  private noteChange(): void {
+    const now = JSON.stringify(this.recipe);
+    if (now === this.lastState) return;
+    if (this.lastState) this.history.push(this.lastState);
+    this.lastState = now;
+    this.undoBar?.();
+  }
+  private undoBar: (() => void) | null = null;
+
+  private undoRedo(dir: -1 | 1, rerender: () => void): void {
+    clearTimeout(this.reloadTimer);
+    this.noteChange();
+    const cur = JSON.stringify(this.recipe);
+    const s = dir < 0 ? this.history.undo(cur) : this.history.redo(cur);
+    if (s === null) return;
+    this.recipe = sanitize(JSON.parse(s) as Recipe);
+    this.lastState = JSON.stringify(this.recipe);
+    this.undoBar?.();
+    rerender();
+    this.preview(true);
+    this.toast(dir < 0 ? '已撤销' : '已重做');
   }
 
   private next(rerender: () => void): HTMLElement {
@@ -355,9 +435,9 @@ export class UI {
   private card(t: SavedToy, refill: () => Promise<unknown>): HTMLElement {
     const r = t.recipe;
     return h('article', { class: 'card' },
-      t.thumb ? h('img', { src: t.thumb, alt: r.name }) : h('div', { class: 'swatch', style: `--c1:${r.shell.color};--c2:${r.filler.color}` }),
+      t.thumb ? h('img', { src: t.thumb, alt: r.name }) : h('div', { class: 'swatch', style: `--c1:${outerShell(r)?.color ?? r.filler.color};--c2:${r.filler.color}` }),
       h('h3', null, r.name),
-      h('p', null, `${getMold(r.mold).name} · ${FILLERS[r.filler.type].name} · ${r.shell.coverage === 'none' ? '无壳' : SHELLS[r.shell.type].name}`),
+      h('p', null, `${r.mold === 'custom' ? '自定义模具' : getMold(r.mold).name} · ${FILLERS[r.filler.type].name}${r.fillings.length ? ` · ${[...new Set(r.fillings.map((c) => FILLINGS[c.type].name))].join('、')}夹心` : ''} · ${shellSummary(r)}`),
       h('div', { class: 'row' },
         h('button', { class: 'chip', onclick: () => { this.recipe = cloneRecipe(r); void setMeta('last', r); this.go('#/play'); } }, '玩'),
         h('button', { class: 'chip', onclick: () => { this.recipe = cloneRecipe(r); this.diyStep = 'filler'; void setMeta('draft', { recipe: r, step: 'filler' }).then(() => this.go('#/diy')); } }, '编辑'),
@@ -370,33 +450,18 @@ export class UI {
   // --- Material lab --------------------------------------------------------------------------------
   private lab(): void {
     const r = cloneRecipe(this.recipe);
+    // Shell sliders stay put when the lab switches the shell off and on again.
+    const labShell = cloneRecipe(r).shells.at(-1) ?? defaultShell('sugar');
     const out = h('div', { class: 'readout' });
     const runs = h('table', { class: 'runs' }, h('tr', null, ...['材质', '最大压深', '峰值力', '裂纹', '剥落', '最小体积'].map((x) => h('th', null, x))));
     const apply = () => void this.app.loadRecipe(r);
-    const test = () => {
-      const w = this.app.world;
-      this.app.resetToy();
-      const f = new FingerTool(w, 0, 0.24);
-      const c = w.center(), top = c[1] + w.extent() * 0.5;
-      const cam = this.app.stage.camera.position;
-      const dx = c[0] - cam.x, dy = top - cam.y, dz = c[2] - cam.z, l = Math.hypot(dx, dy, dz);
-      const ray = { ox: cam.x, oy: cam.y, oz: cam.z, dx: dx / l, dy: dy / l, dz: dz / l };
-      if (!f.begin(ray)) { this.toast('没有按到捏捏'); return; }
-      let t = 0, depth = 0, force = 0, minV = 1;
-      this.app.script = (dt) => {
-        t += dt;
-        const p = t < 1.2 ? 0.7 * (t / 1.2) : t < 2 ? 0.7 : 0;
-        if (t < 2) f.update(ray, p, dt); else f.end();
-        if (t >= 2) f.update(null, 0, dt);
-        depth = Math.max(depth, f.depth);
-        force = Math.max(force, Math.hypot(w.contactors[0].fx, w.contactors[0].fy, w.contactors[0].fz) / (w.body.totalMass * 40));
-        minV = Math.min(minV, w.stats.volumeRatio);
-        if (t > 2.6) {
-          runs.append(h('tr', null, ...[`${FILLERS[r.filler.type].name}${r.shell.coverage === 'none' ? '' : ' + ' + SHELLS[r.shell.type].name}`, depth.toFixed(2), force.toFixed(2), String(w.shell.brokenCount), String(w.shell.detachedCount), minV.toFixed(3)].map((x) => h('td', null, x))));
-          return false;
-        }
-        return true;
-      };
+    const test = async () => {
+      // The standard press runs in the physics core (same steps, same tools); the numbers come back when it ends.
+      const out = await this.app.labPress();
+      if (this.screen !== 'lab') return;
+      if (!('result' in out)) { this.toast(out.why === 'miss' ? '没有按到捏捏' : '测试被打断了，再试一次'); return; }
+      const res = out.result;
+      runs.append(h('tr', null, ...[`${FILLERS[r.filler.type].name}${r.shells.length ? ' + ' + shellSummary(r) : ''}`, res.depth.toFixed(2), res.force.toFixed(2), String(res.cracks), String(res.detached), res.minV.toFixed(3)].map((x) => h('td', null, x))));
     };
     this.root.append(h('section', { class: 'lab' },
       h('header', { class: 'topbar' },
@@ -406,19 +471,20 @@ export class UI {
       h('aside', { class: 'panel' }, h('div', { class: 'panel-body' },
         h('p', { class: 'lead' }, '同一个标准按压（0.7 力度、1.2 秒加压、保持 0.8 秒）测出来的数据都来自正在运行的求解器。'),
         h('label', { class: 'field' }, '填充', select(FILLER_TYPES.map((t) => [t, FILLERS[t as FillerType].name]), r.filler.type, (v) => { r.filler.type = v as FillerType; apply(); })),
-        h('label', { class: 'field' }, '脆壳', select([['none', '无壳'], ...SHELL_TYPES.map((t) => [t, SHELLS[t as ShellType].name] as [string, string])], r.shell.coverage === 'none' ? 'none' : r.shell.type, (v) => {
-          if (v === 'none') r.shell.coverage = 'none'; else { r.shell.coverage = 'full'; r.shell.type = v as ShellType; }
+        h('label', { class: 'field' }, '脆壳', select([['none', '无壳'], ...SHELL_TYPES.map((t) => [t, SHELLS[t as ShellType].name] as [string, string])], outerShell(r)?.type ?? 'none', (v) => {
+          if (v === 'none') r.shells = [];
+          else { const o = outerShell(r); if (o) { o.type = v as ShellType; o.coverage = 'full'; } else r.shells = [{ ...defaultShell(v as ShellType), sliders: { ...labShell.sliders } }]; }
           apply();
         })),
         ...FILLER_SLIDERS.map(([k, label]) => slider(label, r.filler.sliders[k], (v) => { r.filler.sliders[k] = v; apply(); })),
-        ...SHELL_SLIDERS.map(([k, label]) => slider('壳·' + label, r.shell.sliders[k], (v) => { r.shell.sliders[k] = v; apply(); })),
-        h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: test }, '标准按压测试'), h('button', { class: 'btn', onclick: () => this.app.resetToy() }, '重置')),
+        ...SHELL_SLIDERS.map(([k, label]) => slider('壳·' + label, labShell.sliders[k], (v) => { labShell.sliders[k] = v; const o = outerShell(r); if (o) o.sliders[k] = v; apply(); })),
+        h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: () => void test() }, '标准按压测试'), h('button', { class: 'btn', onclick: () => this.app.resetToy() }, '重置')),
         out, runs))));
     apply();
     this.hud = {
       el: out, frame: () => {
         const w = this.app.world, s = w.stats, l = this.app.loop.stats, e = w.bus.totals;
-        out.textContent = `体积比 ${s.volumeRatio.toFixed(3)} · 形变 ${s.deformation.toFixed(3)} · 裂纹 ${w.shell.brokenCount}/${w.shell.bondCount} · 碎片 ${w.frags.list.length}（活动 ${w.frags.activeCount()}）\n`
+        out.textContent = `体积比 ${s.volumeRatio.toFixed(3)} · 形变 ${s.deformation.toFixed(3)} · 裂纹 ${w.cracks}/${w.layers.reduce((a, l) => a + (l.real ? l.shell.bondCount : 0), 0)} · 碎片 ${w.frags.count}（活动 ${w.frags.active}）\n`
           + `物理 ${l.physMs.toFixed(1)} ms/步（求解 ${s.stepMs.toFixed(1)} · 壳 ${s.shellMs.toFixed(1)} · 碎片 ${s.fragMs.toFixed(1)}）· ${l.fps.toFixed(0)} FPS\n`
           + `事件 接触 ${e.Contact} · 裂纹起始 ${e.CrackStart} · 扩展 ${e.CrackPropagation} · 碎裂 ${e.ShellBreak} · 剥落 ${e.ShellPeel} · 碰撞 ${e.FragmentImpact} · 气泡 ${e.BubblePop} · 回弹 ${e.Rebound}`;
       },
@@ -455,32 +521,14 @@ export class UI {
 
 function sanitize(r: Recipe): Recipe { return sanitizeRecipe(r, MOLD_IDS); }
 
-function slider(label: string, value: number, on: (v: number) => void, tip?: string): HTMLElement {
-  const out = h('output', null, Math.round(value * 100).toString());
-  const input = h('input', { type: 'range', min: '0', max: '100', value: String(Math.round(value * 100)), 'aria-label': label, oninput: (e: Event) => {
-    const v = Number((e.target as HTMLInputElement).value) / 100;
-    out.textContent = String(Math.round(v * 100));
-    on(v);
-  } });
-  return h('label', { class: 'slider', title: tip ?? '' }, h('span', null, label), input, out);
-}
 
-function color(label: string, value: string, on: (v: string) => void): HTMLElement {
-  return h('label', { class: 'color' }, h('input', { type: 'color', value, 'aria-label': label, oninput: (e: Event) => on((e.target as HTMLInputElement).value) }), h('span', null, label));
-}
 
-function select(opts: [string, string][], value: string, on: (v: string) => void): HTMLSelectElement {
-  const s = h('select', { onchange: (e: Event) => on((e.target as HTMLSelectElement).value) }, ...opts.map(([v, l]) => h('option', { value: v, selected: v === value }, l)));
-  s.value = value;
-  return s;
-}
 
-function toggleRow(label: string, value: boolean, on: (v: boolean) => void): HTMLElement {
-  return h('label', { class: 'toggle' }, h('span', null, label), h('input', { type: 'checkbox', checked: value, onchange: (e: Event) => on((e.target as HTMLInputElement).checked) }));
-}
 
-function download(name: string, text: string): void {
-  const a = h('a', { href: URL.createObjectURL(new Blob([text], { type: 'application/json' })), download: name.replace(/[\\/:*?"<>|]/g, '_') });
-  document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+
+/** "糖壳" / "糖壳 + 巧克力壳（2 层）" / "无壳". */
+function shellSummary(r: Recipe): string {
+  if (!r.shells.length) return '无壳';
+  const names = r.shells.map((s) => SHELLS[s.type].name);
+  return names.length === 1 ? names[0] : `${names.join(' + ')}（${names.length} 层）`;
 }

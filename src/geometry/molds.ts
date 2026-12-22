@@ -62,6 +62,13 @@ export const MOLDS: MoldDef[] = [
   },
   // ---------- Fruit ----------
   {
+    id: 'cube', name: '方块软糖', series: 'basic',
+    sdf: roundBox(0, 0.82, 0, 0.82, 0.82, 0.82, 0.24),
+    bounds: B(-0.88, 0, -0.88, 0.88, 1.7, 0.88),
+    shell: '#9fd8ff', filler: '#fffaf0', filler2: '#cdeaff', fillerType: 'silicone', shellType: 'sugar', pattern: 'none', face: 'none', accessories: [],
+    build: { targetNodes: 620 },
+  },
+  {
     id: 'strawberry', name: '草莓', series: 'fruit',
     sdf: lathe(0.05, 2.05, (t) => 0.98 * Math.pow(Math.sin(Math.PI * (0.06 + t * 0.9)), 0.75) * (0.5 + 0.5 * Math.pow(t, 0.6)), 0.05),
     bounds: B(-1.05, 0, -1.05, 1.05, 2.1, 1.05),
@@ -112,7 +119,7 @@ export const MOLDS: MoldDef[] = [
   {
     id: 'pudding', name: '布丁', series: 'dessert',
     sdf: lathe(0, 1.35, (t) => 1.0 - 0.28 * t, 0.12),
-    bounds: B(-1.05, -0.1, -1.05, 1.05, 1.5, 1.05),
+    bounds: B(-1.15, -0.15, -1.15, 1.15, 1.5, 1.15),
     shell: '#c9772e', filler: '#ffe08a', filler2: '#ffcf5c', fillerType: 'jelly', shellType: 'caramel', pattern: 'caramel', face: 'none', accessories: [{ kind: 'cherry', at: [0, 1.45, 0], scale: 0.8, color: '#e8344e' }],
   },
   {
@@ -159,6 +166,30 @@ export const MOLDS: MoldDef[] = [
     sdf: roundCylinder(0, 0.62, 0, 0.88, 0.62, 0.4),
     bounds: B(-0.95, 0, -0.95, 0.95, 1.3, 0.95),
     shell: '#ffd9ec', filler: '#ffffff', filler2: '#ffe3f1', fillerType: 'foam', shellType: 'glaze', pattern: 'none', face: 'smile', accessories: [],
+  },
+  {
+    id: 'dumpling', name: '饺子', series: 'dessert',
+    // A half-moon pocket: an ellipsoid bent into a crescent, a pinched ridge along the top, pleats pressed into it.
+    sdf: flatBase(displace(bendZ(smoothUnion(0.18, ellipsoid(0, 0.4, 0, 1.18, 0.62, 0.6), ellipsoid(0, 0.86, 0, 0.98, 0.26, 0.12)), 0.32),
+      (x, y) => -0.035 * (0.5 + 0.5 * Math.cos(x * 15)) * clamp01((y - 0.65) / 0.3)), 0.02, 0.1),
+    bounds: B(-1.22, 0, -0.68, 1.22, 1.18, 0.95),
+    shell: '#fff7e8', filler: '#fffdf6', filler2: '#ffe9c4', fillerType: 'silicone', shellType: 'flex', pattern: 'none', face: 'none', accessories: [],
+    build: { targetNodes: 640 },
+  },
+  {
+    id: 'bun', name: '包子', series: 'dessert',
+    // A soft dome with the twisted pleats of a steamed bun gathered at the top.
+    sdf: displace(smoothUnion(0.22, flatBase(ellipsoid(0, 0.55, 0, 1.05, 0.72, 1.05), 0.02, 0.12), sphere(0, 1.24, 0, 0.15)),
+      (x, y, z) => -0.032 * (0.5 + 0.5 * Math.cos(14 * Math.atan2(z, x) + 5 * Math.hypot(x, z))) * clamp01((y - 0.72) / 0.35)),
+    bounds: B(-1.1, 0, -1.1, 1.1, 1.45, 1.1),
+    shell: '#fffaf2', filler: '#fffef9', filler2: '#f3e3c8', fillerType: 'foam', shellType: 'glaze', pattern: 'none', face: 'none', accessories: [],
+  },
+  {
+    id: 'tangyuan', name: '汤圆', series: 'dessert',
+    sdf: flatBase(ellipsoid(0, 0.8, 0, 0.92, 0.8, 0.92), 0.04, 0.12),
+    bounds: B(-0.95, 0, -0.95, 0.95, 1.62, 0.95),
+    shell: '#ffffff', filler: '#ffffff', filler2: '#f6eef6', fillerType: 'jelly', shellType: 'wax', pattern: 'none', face: 'smile', accessories: [],
+    shellCoverage: 'none',
   },
   // ---------- Cute ----------
   {
@@ -215,7 +246,7 @@ export const MOLDS: MoldDef[] = [
   {
     id: 'jelly', name: '透明果冻', series: 'special',
     sdf: lathe(0, 1.4, (t) => 0.98 - 0.3 * t * t, 0.18),
-    bounds: B(-1.0, -0.1, -1.0, 1.0, 1.6, 1.0),
+    bounds: B(-1.2, -0.2, -1.2, 1.2, 1.6, 1.2),
     shell: '#bfe9ff', filler: '#9fe3ff', filler2: '#ffffff', fillerType: 'clear', shellType: 'sugar', pattern: 'none', face: 'none', accessories: [],
     decor: { bubbles: 0.6, glitter: 0.3 }, shellCoverage: 'none',
   },
@@ -233,6 +264,14 @@ export const MOLDS: MoldDef[] = [
     id: 'bubbleball', name: '气泡球', series: 'special', sdf: ball, bounds: B(-1, 0, -1, 1, 2, 1),
     shell: '#dff6ff', filler: '#c8f0ff', filler2: '#ffffff', fillerType: 'bubble', shellType: 'caramel', pattern: 'none', face: 'none', accessories: [],
     decor: { bubbles: 1 },
+  },
+  {
+    id: 'gem', name: '水晶宝石', series: 'special',
+    // Brilliant-cut gem: table, 8 crown facets, 8 pavilion facets, with the pavilion tip cut flat so it stands.
+    sdf: flatBase(gem(0, 1.0, 0, 1.0, 0.04), 0.4, 0.08),
+    bounds: B(-1.05, 0, -1.05, 1.05, 1.7, 1.05),
+    shell: '#d6f1ff', filler: '#bfe8ff', filler2: '#ffffff', fillerType: 'crystal', shellType: 'crystal', pattern: 'none', face: 'none', accessories: [],
+    decor: { glitter: 0.6 }, build: { targetNodes: 640 },
   },
   {
     id: 'rainbow', name: '彩虹脆皮球', series: 'special', sdf: ball, bounds: B(-1, 0, -1, 1, 2, 1),
@@ -262,4 +301,25 @@ function flatBase(s: SDF, cut: number, k: number): SDF {
   };
 }
 function scaleZ(s: SDF, k: number): SDF { return (x, y, z) => s(x, y, z / k) * Math.min(1, k); }
+function clamp01(v: number): number { return v < 0 ? 0 : v > 1 ? 1 : v; }
+/** Bends a shape around the y axis into a crescent: the ends (large |x|) move back by k * x^2 (distance bound kept). */
+function bendZ(s: SDF, k: number): SDF { return (x, y, z) => s(x, y, z + k * x * x) * 0.8; }
+/** Convex brilliant-cut gem of girdle radius r centred at (cx, cy, cz), edges rounded by round. */
+function gem(cx: number, cy: number, cz: number, r: number, round: number): SDF {
+  const planes: number[] = [];
+  const add = (nx: number, ny: number, nz: number, d: number) => { const l = Math.hypot(nx, ny, nz); planes.push(nx / l, ny / l, nz / l, d); };
+  add(0, 1, 0, 0.52 * r); // table
+  for (let k = 0; k < 8; k++) {
+    const a = (k / 8) * Math.PI * 2, b = a + Math.PI / 8;
+    add(Math.cos(a) * 0.82, 0.62, Math.sin(a) * 0.82, 0.86 * r); // crown
+    add(Math.cos(b) * 0.7, -0.72, Math.sin(b) * 0.7, 0.66 * r); // pavilion
+    add(Math.cos(a), 0, Math.sin(a), r); // girdle
+  }
+  return (x, y, z) => {
+    const px = x - cx, py = y - cy, pz = z - cz;
+    let d = -Infinity;
+    for (let i = 0; i < planes.length; i += 4) d = Math.max(d, planes[i] * px + planes[i + 1] * py + planes[i + 2] * pz - planes[i + 3] + round);
+    return d - round;
+  };
+}
 void union; void smoothSubtract;

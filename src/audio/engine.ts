@@ -1,8 +1,13 @@
 // Web Audio engine: plays the director's voice plans with real recorded grains (CC0, see
 // public/audio/LICENSES.md) layered with synthesis, plus continuous layers driven every physics
 // step (rubbing, wet squelch bed, stretch creak, rebound air). Created on the first user gesture.
-import type { World } from '../physics/world';
+import type { ToyState } from '../physics/toystate';
+import type { ContinuousState, PhysEvent } from '../physics/events';
+
+/** What the engine reads after each physics step: the step's events and continuous drive values. */
+export interface AudioFeed { readonly time: number; readonly bus: { readonly events: readonly PhysEvent[]; readonly count: number; readonly cont: ContinuousState } }
 import { Director, VoiceCtx, VoicePlan, clamp } from './director';
+import { SHELLS } from '../physics/materials';
 
 interface Grain { offset: number; dur: number; norm: number }
 interface Bank { buf: AudioBuffer; short: Grain[]; long: Grain[] }
@@ -25,6 +30,9 @@ export class AudioEngine {
   private bed!: { gain: GainNode; filter: BiquadFilterNode; src: AudioBufferSourceNode | null };
   private creak!: { gain: GainNode; osc: OscillatorNode; filter: BiquadFilterNode };
   private air!: { gain: GainNode; filter: BiquadFilterNode };
+  /** Filling running out through a tear, and filling moving about inside the sacs. */
+  private flow!: { gain: GainNode; filter: BiquadFilterNode };
+  private slosh!: { gain: GainNode; filter: BiquadFilterNode };
   private anchorA = 0; private anchorP = 0;
   private rubGrainT = 0;
 
@@ -107,20 +115,34 @@ export class AudioEngine {
       loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus);
       this.air = { gain, filter };
     }
+    {
+      const filter = ctx.createBiquadFilter(); filter.type = 'bandpass'; filter.frequency.value = 800; filter.Q.value = 1.6;
+      const gain = ctx.createGain(); gain.gain.value = 0;
+      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus);
+      this.flow = { gain, filter };
+    }
+    {
+      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 260; filter.Q.value = 5;
+      const gain = ctx.createGain(); gain.gain.value = 0;
+      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus);
+      this.slosh = { gain, filter };
+    }
   }
 
   /** Voice context for the current toy. */
-  static voiceCtx(w: World): VoiceCtx {
+  static voiceCtx(w: Pick<ToyState, 'recipe' | 'shellMat' | 'filler' | 'fluids'>): VoiceCtx {
     const r = w.recipe;
+    const layers = r.shells.map((s) => ({ shell: SHELLS[s.type].voice, hardness: s.sliders.hardness, thickness: s.sliders.thickness }));
+    const o = layers[layers.length - 1];
     return {
-      shell: w.shellMat.base.voice, filler: w.filler.base.voice,
-      hardness: r.shell.sliders.hardness, thickness: r.shell.sliders.thickness,
-      wet: w.filler.stick, soft: r.filler.sliders.soft,
+      shell: o ? o.shell : w.shellMat.base.voice, filler: w.filler.base.voice,
+      hardness: o ? o.hardness : 0.5, thickness: o ? o.thickness : 0.5,
+      wet: w.filler.stick, soft: r.filler.sliders.soft, layers, fillings: w.fluids.map((f) => f.voice),
     };
   }
 
   /** Called after every physics step. */
-  process(w: World, vctx: VoiceCtx): void {
+  process(w: AudioFeed, vctx: VoiceCtx): void {
     const ctx = this.ctx;
     if (!ctx || ctx.state !== 'running') return;
     const now = ctx.currentTime;
@@ -136,7 +158,7 @@ export class AudioEngine {
     this.continuous(w, vctx, when);
   }
 
-  private continuous(w: World, v: VoiceCtx, when: number): void {
+  private continuous(w: AudioFeed, v: VoiceCtx, when: number): void {
     const c = w.bus.cont, T = 0.035;
     const shellRub = c.shellContact;
     const slide = clamp(c.slide * 0.22, 0, 1);
@@ -156,10 +178,18 @@ export class AudioEngine {
     const comp = clamp(c.compression * 9, 0, 1);
     this.bed.gain.gain.setTargetAtTime(comp * (0.06 + 0.3 * wet) * (0.3 + c.force), when, 0.05);
     this.bed.filter.frequency.setTargetAtTime(280 + 900 * wet + 500 * comp, when, 0.05);
-    const st = clamp(c.stretch * 3, 0, 1);
+    // A sac close to its limit creaks like a stretched skin.
+    const strain = clamp((c.sacLoad - 0.55) / 0.45, 0, 1);
+    const st = Math.max(clamp(c.stretch * 3, 0, 1), strain * 0.7);
     this.creak.gain.gain.setTargetAtTime(st * 0.05, when, 0.04);
     this.creak.osc.frequency.setTargetAtTime(80 + 120 * st, when, 0.05);
     this.air.gain.gain.setTargetAtTime(clamp(c.rebound * 6, 0, 1) * 0.08 * (1 - c.exposure * 0.3), when, 0.08);
+    const out = clamp(c.outflow * 1.4, 0, 1), airy = v.fillings?.[0] === 'air';
+    this.flow.gain.gain.setTargetAtTime(out * (airy ? 0.12 : 0.16), when, 0.04);
+    this.flow.filter.frequency.setTargetAtTime(airy ? 3200 : 420 + 900 * out, when, 0.05);
+    const sl = clamp(c.slosh * 1.1, 0, 1);
+    this.slosh.gain.gain.setTargetAtTime(sl * 0.22, when, 0.06);
+    this.slosh.filter.frequency.setTargetAtTime(180 + 260 * sl, when, 0.06);
   }
 
   private play(p: VoicePlan, t: number, v: VoiceCtx): void {
@@ -225,6 +255,38 @@ export class AudioEngine {
         o.connect(gn); env(gn.gain, t, p.gain * 0.5, 0.002, p.dur);
         o.start(t); o.stop(t + p.dur + 0.05);
         end = Math.max(t + p.dur + 0.05, this.tick(t, p.gain * 0.3, 3000, 0.003, out));
+        break;
+      }
+      case 'burst': {
+        // The wall snaps (a low, wide pop), then the filling gives.
+        const o = ctx.createOscillator(), gn = g(0);
+        o.type = 'sine';
+        o.frequency.setValueAtTime(420 * p.rate, t); o.frequency.exponentialRampToValueAtTime(95 * p.rate, t + 0.11);
+        o.connect(gn); env(gn.gain, t, p.gain * 0.7, 0.002, 0.12);
+        o.start(t); o.stop(t + 0.3);
+        end = Math.max(t + 0.3, this.tick(t, p.gain * 0.6, 1500 + 2200 * p.bright, 0.012, out), this.burst(t + 0.012, p.gain * 0.55, 700 * p.rate, 1.2, p.dur, out));
+        if (useSamples && this.squelch) end = Math.max(end, this.grain(this.squelch, true, { ...p, gain: p.gain }, t + 0.015, out, 1.1));
+        break;
+      }
+      case 'ooze': {
+        if (useSamples && this.squelch) end = this.grain(this.squelch, p.dur > 0.1, { ...p, rate: p.rate * 0.85 }, t, out, 0.7);
+        else end = this.burst(t, p.gain * 0.45, 480 * p.rate, 2.6, p.dur, out);
+        break;
+      }
+      case 'splat': {
+        end = Math.max(this.burst(t, p.gain * 0.45, 900 * p.rate, 1.1, p.dur, out), this.thump(t, p.gain * 0.3, 170 * p.rate, 0.035, g));
+        if (useSamples && this.squelch) end = Math.max(end, this.grain(this.squelch, false, { ...p, rate: p.rate * 1.15 }, t, out, 0.55));
+        break;
+      }
+      case 'rattle': {
+        for (let i = 0; i < 3; i++) end = Math.max(end, this.tick(t + i * 0.009 * (0.6 + p.variant), p.gain * 0.5, 3600 * p.rate * (0.85 + 0.15 * i), 0.005, out));
+        end = Math.max(end, this.partial(t, 2100 * p.rate * (0.9 + p.variant * 0.3), p.gain * 0.14, 0.035, g));
+        break;
+      }
+      case 'hiss': end = this.burst(t, p.gain * 0.5, 3400 * p.rate, 0.6, p.dur, out); break;
+      case 'rip': {
+        for (let i = 0; i < 3; i++) end = Math.max(end, this.tick(t + Math.random() * p.dur, p.gain * 0.5, 1300 * p.rate, 0.008, out));
+        end = Math.max(end, this.burst(t, p.gain * 0.3, 600 * p.rate, 1.4, p.dur, out));
         break;
       }
       case 'fwump': end = this.burst(t, p.gain * 0.4, 300 * p.rate, 0.5, p.dur, out); break;

@@ -10,6 +10,8 @@ test('home: menu renders, the toy answers a press, audio unlocks on the first ge
   await shot(page, '01-home');
   const before = await stats(page);
   expect(before.cracks).toBe(0);
+  // The simulation runs in the physics Web Worker (no silent fallback to the main thread).
+  expect(before.physics).toBe('worker');
   await hold(page, 2600);
   await page.waitForTimeout(400);
   const after = await stats(page);
@@ -18,7 +20,7 @@ test('home: menu renders, the toy answers a press, audio unlocks on the first ge
   expect(after.events.CrackStart).toBeGreaterThan(0);
   expect(audio.ctx).toBe('running');
   expect(Number(audio.played)).toBeGreaterThan(0);
-  record('home', { cracksAfterHold: after.cracks, events: after.events, audio, gl: await page.evaluate(() => window.__crackle.gl()) });
+  record('home', { physics: after.physics, cracksAfterHold: after.cracks, events: after.events, audio, gl: await page.evaluate(() => window.__crackle.gl()) });
   noErrors(errors);
 });
 
@@ -86,7 +88,7 @@ test('play: progressive press, rub, two-sided squeeze, pinch-pull, reset', async
   noErrors(errors);
 });
 
-test('DIY: full flow mold → filler → decor → demold → shell → finish, saved, survives reload, export/import, share', async ({ page }) => {
+test('DIY: full flow mold → filler → filling → decor → demold → shell → finish, saved, survives reload, export/import, share', async ({ page }) => {
   const errors = await open(page, '#/diy');
   await page.getByRole('button', { name: '新做一个' }).click();
   await page.getByRole('button', { name: '小熊' }).click();
@@ -98,6 +100,7 @@ test('DIY: full flow mold → filler → decor → demold → shell → finish, 
   await page.getByRole('slider', { name: '软硬' }).fill('80');
   await page.waitForTimeout(700);
   await shot(page, '07-diy-filler');
+  await page.getByRole('button', { name: /下一步：包夹心/ }).click();
   await page.getByRole('button', { name: /下一步：加装饰/ }).click();
   await page.getByRole('slider', { name: '亮片' }).fill('70');
   await page.getByRole('slider', { name: '气泡' }).fill('60');
@@ -109,10 +112,9 @@ test('DIY: full flow mold → filler → decor → demold → shell → finish, 
   await page.getByRole('slider', { name: '厚度' }).fill('70');
   await page.waitForTimeout(900);
   await shot(page, '08-diy-shell');
-  // Paint mode: brush strokes on the toy.
-  await page.getByRole('button', { name: '笔刷涂抹' }).click();
-  await page.getByRole('button', { name: '不要壳' }).click();
-  await page.getByRole('button', { name: '笔刷涂抹' }).click();
+  // Paint mode: take the dipped layer off and coat only where the brush goes (a painted caramel layer).
+  await page.getByRole('button', { name: '去掉这层' }).click();
+  await page.getByRole('button', { name: '笔刷关' }).click();
   const p = await toy(page);
   await page.mouse.move(p.x - 50, p.y);
   await page.mouse.down();
@@ -167,7 +169,7 @@ test('DIY: full flow mold → filler → decor → demold → shell → finish, 
 test('material lab: the standard press is measured from the running solver', async ({ page }) => {
   const errors = await open(page, '#/lab');
   const rows: string[][] = [];
-  for (const [filler, shell] of [['慢回弹海绵', '糖壳'], ['硅胶', '糖壳'], ['软泥', '无壳']]) {
+  for (const [filler, shell] of [['慢回弹海绵', '薄糖壳'], ['硅胶', '薄糖壳'], ['软泥', '无壳']]) {
     await page.getByRole('combobox').nth(0).selectOption({ label: filler });
     await page.getByRole('combobox').nth(1).selectOption({ label: shell });
     await page.waitForTimeout(1200);
@@ -179,7 +181,7 @@ test('material lab: the standard press is measured from the running solver', asy
   await shot(page, '12-lab');
   const depth = Object.fromEntries(rows.map((r) => [r[0], Number(r[1])]));
   // Foam presses deeper than silicone under the same force.
-  expect(depth['慢回弹海绵 + 糖壳']).toBeGreaterThan(depth['硅胶 + 糖壳']);
+  expect(depth['慢回弹海绵 + 薄糖壳']).toBeGreaterThan(depth['硅胶 + 薄糖壳']);
   record('lab', rows);
   noErrors(errors);
 });
@@ -205,4 +207,18 @@ test('settings: quality and audio settings persist; pure ASMR and endless modes 
   await expect(page.locator('.stat')).toContainText('第 1 层');
   await expect(page.locator('.stat')).toContainText('FPS');
   noErrors(errors);
+});
+
+test('physics falls back to the main thread when the physics worker cannot load, and the toy still plays', async ({ page }) => {
+  await page.route('**/physics.worker*', (r) => r.abort());
+  const errors = await open(page, '#/play');
+  const s0 = await stats(page);
+  expect(s0.physics).toBe('main');
+  await hold(page, 2000);
+  await page.waitForTimeout(400);
+  const s1 = await stats(page);
+  expect(s1.cracks).toBeGreaterThan(0);
+  expect(s1.stepsPerSec).toBeGreaterThan(30);
+  // The only error allowed is the blocked worker script itself.
+  expect(errors.filter((e) => !/physics\.worker|Failed to load resource|net::ERR_FAILED/i.test(e))).toEqual([]);
 });

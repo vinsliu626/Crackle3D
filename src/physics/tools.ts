@@ -178,6 +178,8 @@ export class SqueezeTool {
   private gap = 0;
   private vs = 0;
   private height = 0;
+  /** A liquid or air core squirts away unless the palms hold it at its middle, wherever that moves to. */
+  private hold = false;
   private rx = 1; private rz = 0;
   radius = 0.55;
 
@@ -194,7 +196,9 @@ export class SqueezeTool {
     this.height = B.min[1] + (B.max[1] - B.min[1]) * Math.min(0.85, Math.max(0.2, heightFrac));
     // Start at the widest extent along the squeeze axis.
     let ext = 0;
-    const x = w.body.x, [cx, , cz] = w.center();
+    const x = w.body.x, [cx, cy, cz] = w.center();
+    this.hold = w.fluidCore;
+    if (this.hold) this.height = cy;
     for (let i = 0; i < w.body.n; i++) ext = Math.max(ext, Math.abs((x[i * 3] - cx) * this.rx + (x[i * 3 + 2] - cz) * this.rz));
     this.gap = ext + this.radius * 1.02;
     this.vs = 0;
@@ -214,6 +218,7 @@ export class SqueezeTool {
   update(pressure: number, dt: number): void {
     if (!this.active) { this.left.active = this.right.active = false; return; }
     const w = this.world;
+    if (this.hold) this.height += (w.center()[1] - this.height) * 0.35;
     const Fmax = w.body.totalMass * GRAVITY * SQUEEZE_FORCE.k;
     // The body pushes the left pad toward -right and the right pad toward +right.
     const reaction = 0.5 * (Math.max(0, -(this.left.fx * this.rx + this.left.fz * this.rz)) + Math.max(0, this.right.fx * this.rx + this.right.fz * this.rz));

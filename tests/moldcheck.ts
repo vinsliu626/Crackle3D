@@ -1,14 +1,20 @@
 // Every mold goes through the same pipeline and must behave: settles without cracking, keeps its
-// volume, deforms and cracks locally under a press, and stays finite.
+// volume, deforms and cracks locally under a press, and stays finite. Split over molds-1..4.test.ts, which run at once.
 import { describe, expect, it } from 'vitest';
 import { MOLDS } from '../src/geometry/molds';
 import { applyMold } from '../src/game/diy';
 import { defaultRecipe } from '../src/game/recipe';
 import { asset, World, FingerTool } from './helpers';
+import { meshProblem } from '../src/game/assetbuild';
+import { faceMin } from '../src/geometry/moldspec';
 
+const PARTS = 4;
+
+export function checkMolds(part: number): void {
 const rows: string[] = [];
+const mine = MOLDS.filter((_, i) => i % PARTS === part);
 
-describe.each(MOLDS.map((m) => [m.id]))('mold %s', (id) => {
+describe.each(mine.map((m) => [m.id]))('mold %s', (id) => {
   it('builds, rests, and cracks under a press', () => {
     const t0 = performance.now();
     const a = asset(id);
@@ -19,6 +25,11 @@ describe.each(MOLDS.map((m) => [m.id]))('mold %s', (id) => {
     const w = new World(a, r, 'medium');
     const loadMs = performance.now() - t1;
     expect(a.tet.nodes.length / 3).toBeGreaterThan(150);
+    // A valid mesh: closed tet boundary and closed, consistently wound visible surface; the shape never crosses its
+    // bounds (the mesher would cut it open there).
+    expect(meshProblem(a)).toBeNull();
+    const m = MOLDS.find((x) => x.id === id)!;
+    for (let ax = 0; ax < 3; ax++) for (let side = 0; side < 2; side++) expect(faceMin(m.sdf, m.bounds, ax, side)).toBeGreaterThan(-0.05);
     expect(a.tiles.count).toBeGreaterThan(30);
     // Rest for 2 s: no cracks, no drift, volume kept.
     for (let i = 0; i < 120; i++) w.step(1 / 60);
@@ -59,6 +70,7 @@ describe.each(MOLDS.map((m) => [m.id]))('mold %s', (id) => {
 describe('mold summary', () => {
   it('prints the measured table', () => {
     console.log('\n' + rows.join('\n'));
-    expect(rows.length).toBe(MOLDS.length);
+    expect(rows.length).toBe(mine.length);
   });
 });
+}

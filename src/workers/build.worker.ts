@@ -1,18 +1,15 @@
-// Builds mold assets (SDF -> tet mesh, visual surface, shell tiles, embeddings) off the main thread.
-import { MOLDS } from '../geometry/molds';
-import { buildBody } from '../geometry/build';
+// Builds mold assets (SDF -> tet mesh, visual surface, shell tile layers, embeddings) off the main thread.
+import { buildAsset, type AssetReq } from '../game/assetbuild';
 
-self.onmessage = (e: MessageEvent<{ id: string }>) => {
-  const id = e.data.id;
-  const m = MOLDS.find((x) => x.id === id);
-  if (!m) { postMessage({ id, error: 'unknown mold' }); return; }
+self.onmessage = (e: MessageEvent<{ key: string; req: AssetReq }>) => {
+  const { key, req } = e.data;
   try {
-    const asset = buildBody(m.id, m.sdf, m.bounds, m.build);
+    const asset = buildAsset(key, req);
     const transfer: ArrayBuffer[] = [];
     collect(asset, transfer, new Set());
-    (self as unknown as Worker).postMessage({ id, asset }, transfer);
+    (self as unknown as Worker).postMessage({ key, asset }, transfer);
   } catch (err) {
-    postMessage({ id, error: String(err) });
+    postMessage({ key, error: err instanceof Error ? err.message : String(err) });
   }
 };
 

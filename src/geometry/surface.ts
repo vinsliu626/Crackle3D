@@ -46,29 +46,36 @@ export function buildSurface(sdf: SDF, bounds: Bounds, cell: number): SurfaceMes
   }
   // Quads across sign-changing grid edges.
   const idx: number[] = [];
+  /** Grid axis each triangle's quad crosses (its winding convention). */
+  const axisOf: number[] = [];
+  let axis = 0;
   const quad = (a: number, b: number, c: number, d: number, flip: boolean) => {
     if (a < 0 || b < 0 || c < 0 || d < 0) return;
     if (flip) { const t = b; b = d; d = t; }
     // Split along the shorter diagonal for better triangles.
     const dac = dist2(pos, a, c), dbd = dist2(pos, b, d);
     if (dac < dbd) idx.push(a, b, c, a, c, d); else idx.push(a, b, d, b, c, d);
+    axisOf.push(axis, axis);
   };
   for (let i = 1; i < nx - 1; i++) for (let j = 1; j < ny - 1; j++) for (let k = 1; k < nz - 1; k++) {
     const s0 = field[gid(i, j, k)] < 0;
     // +x edge
+    axis = 0;
     if (i < nx - 1 && s0 !== (field[gid(i + 1, j, k)] < 0)) {
       quad(cellVert[cid(i, j - 1, k - 1)], cellVert[cid(i, j, k - 1)], cellVert[cid(i, j, k)], cellVert[cid(i, j - 1, k)], !s0);
     }
+    axis = 1;
     if (j < ny - 1 && s0 !== (field[gid(i, j + 1, k)] < 0)) {
       quad(cellVert[cid(i - 1, j, k - 1)], cellVert[cid(i - 1, j, k)], cellVert[cid(i, j, k)], cellVert[cid(i, j, k - 1)], !s0);
     }
+    axis = 2;
     if (k < nz - 1 && s0 !== (field[gid(i, j, k + 1)] < 0)) {
       quad(cellVert[cid(i - 1, j - 1, k)], cellVert[cid(i, j - 1, k)], cellVert[cid(i, j, k)], cellVert[cid(i - 1, j, k)], !s0);
     }
   }
   const positions = new Float64Array(pos);
   let indices: Uint32Array = new Uint32Array(idx);
-  indices = fixOrientation(sdf, positions, indices);
+  indices = fixOrientation(sdf, positions, indices, axisOf);
   relax(sdf, positions, indices, 3);
   const p32 = new Float32Array(positions);
   const normals = new Float32Array(p32.length);
@@ -81,9 +88,14 @@ function dist2(p: number[], a: number, b: number): number {
   return dx * dx + dy * dy + dz * dz;
 }
 
-/** Make every triangle face along the SDF gradient (outward). */
-function fixOrientation(sdf: SDF, p: Float64Array, idx: Uint32Array): Uint32Array {
-  const g = [0, 0, 0];
+/**
+ * Make the triangles face outward. Surface nets winds every quad of one grid axis the same way relative to the inside,
+ * so the outward convention is decided per axis by an area-weighted vote against the SDF gradient. (Deciding per
+ * triangle flips single triangles at sharp tips and pinches, where the sampled gradient is unreliable, and leaves
+ * culled gaps in the surface.)
+ */
+function fixOrientation(sdf: SDF, p: Float64Array, idx: Uint32Array, axisOf: readonly number[]): Uint32Array {
+  const g = [0, 0, 0], vote = [0, 0, 0];
   for (let t = 0; t < idx.length; t += 3) {
     const a = idx[t], b = idx[t + 1], c = idx[t + 2];
     const ux = p[b * 3] - p[a * 3], uy = p[b * 3 + 1] - p[a * 3 + 1], uz = p[b * 3 + 2] - p[a * 3 + 2];
@@ -91,8 +103,10 @@ function fixOrientation(sdf: SDF, p: Float64Array, idx: Uint32Array): Uint32Arra
     const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
     const cx = (p[a * 3] + p[b * 3] + p[c * 3]) / 3, cy = (p[a * 3 + 1] + p[b * 3 + 1] + p[c * 3 + 1]) / 3, cz = (p[a * 3 + 2] + p[b * 3 + 2] + p[c * 3 + 2]) / 3;
     gradient(sdf, cx, cy, cz, g);
-    if (nx * g[0] + ny * g[1] + nz * g[2] < 0) { idx[t + 1] = c; idx[t + 2] = b; }
+    const gl = Math.hypot(g[0], g[1], g[2]) || 1;
+    vote[axisOf[t / 3]] += (nx * g[0] + ny * g[1] + nz * g[2]) / gl;
   }
+  for (let t = 0; t < idx.length; t += 3) if (vote[axisOf[t / 3]] < 0) { const b = idx[t + 1]; idx[t + 1] = idx[t + 2]; idx[t + 2] = b; }
   return idx;
 }
 

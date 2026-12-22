@@ -9,6 +9,8 @@ export interface Fragment {
   id: number;
   tiles: number[];
   copies: number[];
+  /** Shell layer the piece came from (innermost 0). */
+  layer: number;
   localTop: Float32Array; localBot: Float32Array; localN: Float32Array;
   pts: Float32Array; // collision points, local
   pos: Float64Array; q: Float64Array; v: Float64Array; w: Float64Array;
@@ -46,7 +48,7 @@ export class FragmentSystem {
   clear(): void { this.list.length = 0; this.seed = 0x9e3779b9; }
 
   create(tiles: number[], copies: number[], top: Float32Array, bot: Float32Array, nrm: Float32Array,
-    vx: number, vy: number, vz: number, kick: number, density: number, thickness: number, tileArea: number): Fragment {
+    vx: number, vy: number, vz: number, kick: number, density: number, thickness: number, tileArea: number, layer = 0): Fragment {
     const n = copies.length;
     let cx = 0, cy = 0, cz = 0;
     for (const c of copies) { cx += top[c * 3] + bot[c * 3]; cy += top[c * 3 + 1] + bot[c * 3 + 1]; cz += top[c * 3 + 2] + bot[c * 3 + 2]; }
@@ -97,7 +99,7 @@ export class FragmentSystem {
     }
     const nl = Math.hypot(nx, ny, nz) || 1;
     const f: Fragment = {
-      id: this.nextId++, tiles, copies, localTop, localBot, localN, pts: new Float32Array(pts),
+      id: this.nextId++, tiles, copies, layer, localTop, localBot, localN, pts: new Float32Array(pts),
       pos: new Float64Array([cx, cy, cz]), q: new Float64Array([0, 0, 0, 1]),
       v: new Float64Array([vx + (nx / nl) * kick, vy + (ny / nl) * kick + kick * 0.4, vz + (nz / nl) * kick]),
       w: new Float64Array([(this.rand() - 0.5) * 6 * kick, (this.rand() - 0.5) * 6 * kick, (this.rand() - 0.5) * 6 * kick]),
@@ -199,7 +201,7 @@ export class FragmentSystem {
     // A real impact: the piece was airborne and closes fast; resting contact and jitter stay silent.
     if (surface !== 3 && wasAir > 0.035 && -vn > 1.1 && time - f.lastImpact > 0.08) {
       f.lastImpact = time;
-      events.emit('FragmentImpact', wx, wy, wz, Math.min(1, (vn * vn) / 40), f.radius, -vn, surface === 1 ? 1 : 0);
+      events.emit('FragmentImpact', wx, wy, wz, Math.min(1, (vn * vn) / 40), f.radius, -vn, surface === 1 ? 1 : 0, f.layer);
     }
     const Iw = this.worldInvI(f);
     // r x n
@@ -386,9 +388,11 @@ export class FragmentSystem {
   }
 
   /** Writes rendered vertex data of every fragment into the shell copy buffers. */
-  write(top: Float32Array, bot: Float32Array, nrm: Float32Array): void {
+  /** Writes the pieces of one shell layer into that layer's vertex arrays. */
+  write(top: Float32Array, bot: Float32Array, nrm: Float32Array, layer = 0): void {
     const R = this.R;
     for (const f of this.list) {
+      if (f.layer !== layer) continue;
       quat(f.q, R);
       const p = f.pos;
       for (let i = 0; i < f.copies.length; i++) {

@@ -6,13 +6,11 @@ import { buildTiles, TileSet } from './tiles';
 import { embedPoints, Embedding, SurfaceEmbedding, embedOnSurface } from './embed';
 import type { SDF } from './sdf';
 
-export interface BodyAsset {
-  id: string;
-  tet: TetMesh;
-  surface: SurfaceMesh;
-  visEmbed: Embedding;
+/** One shell layer's fracture network: Voronoi tiles over the visual surface, bonds, and their bindings. */
+export interface TileLayer {
+  /** Tile size (body units) and seed this layer was built with. */
+  size: number; seed: number;
   tiles: TileSet;
-  /** Bond probes, A side then B side (2 * bonds). */
   /** Bond probes (A then B) bound to the physics surface. */
   probeSurf: SurfaceEmbedding;
   /** Tile centroids bound to the physics surface (tile normals come from the physics surface). */
@@ -24,6 +22,19 @@ export interface BodyAsset {
   tileOfVert: Int32Array;
   /** Physics surface node -> owning tile (nearest), for fragment re-sticking and peeling. */
   tileOfNode: Int32Array;
+}
+
+export interface BodyAsset extends TileLayer {
+  id: string;
+  tet: TetMesh;
+  surface: SurfaceMesh;
+  visEmbed: Embedding;
+  /** Shell fracture networks; layers[0] is also spread onto the asset itself (the original single-shell fields). */
+  layers: TileLayer[];
+  /** Depth of each tet centroid below the surface (-SDF), for core bands and filling placement. */
+  tetDepth: Float32Array;
+  /** Tet across each face (face k is opposite vertex k), -1 on the boundary. */
+  tetNbr: Int32Array;
   bounds: Bounds;
   buildMs: number;
 }
@@ -33,6 +44,8 @@ export interface BuildOptions {
   visualCell?: number;
   tileSize?: number;
   seed?: number;
+  /** Extra shell layers' tile sizes and seeds (layer 0 uses tileSize / seed). */
+  layers?: { size: number; seed: number }[];
 }
 
 export function buildBody(id: string, sdf: SDF, bounds: Bounds, opt: BuildOptions = {}): BodyAsset {
@@ -46,7 +59,21 @@ export function buildBody(id: string, sdf: SDF, bounds: Bounds, opt: BuildOption
   const b2: Bounds = { min: [bounds.min[0], bounds.min[1] - minY, bounds.min[2]], max: [bounds.max[0], bounds.max[1] - minY, bounds.max[2]] };
   const surface = buildSurface(shifted, b2, opt.visualCell ?? 0.042);
   const visEmbed = embedPoints(tet.nodes, tet.tets, tet.spacing, surface.positions);
-  const tiles = buildTiles(surface, opt.tileSize ?? 0.15, opt.seed ?? 7);
+  const L0 = buildTileLayer(tet, surface, opt.tileSize ?? 0.15, opt.seed ?? 7);
+  const layers = [L0, ...(opt.layers ?? []).map((l) => buildTileLayer(tet, surface, l.size, l.seed))];
+  const nT = tet.tets.length / 4, T = tet.tets, N = tet.nodes;
+  const tetDepth = new Float32Array(nT);
+  for (let t = 0; t < nT; t++) {
+    let cx = 0, cy = 0, cz = 0;
+    for (let k = 0; k < 4; k++) { const o = T[t * 4 + k] * 3; cx += N[o]; cy += N[o + 1]; cz += N[o + 2]; }
+    tetDepth[t] = -shifted(cx / 4, cy / 4, cz / 4);
+  }
+  return { id, tet, surface, visEmbed, ...L0, layers, tetDepth, tetNbr: tetNeighbors(T), bounds: b2, buildMs: performance.now() - t0 };
+}
+
+/** Tile network of one shell layer over the visual surface, bound to the physics surface. */
+export function buildTileLayer(tet: TetMesh, surface: SurfaceMesh, size: number, seed: number): TileLayer {
+  const tiles = buildTiles(surface, size, seed);
   const bc = tiles.bonds.count;
   const probes = new Float32Array(bc * 6);
   probes.set(tiles.bonds.probeA, 0);
@@ -57,7 +84,7 @@ export function buildBody(id: string, sdf: SDF, bounds: Bounds, opt: BuildOption
   // Triangle centroid grid for nearest-tile queries.
   const I = surface.indices, P = surface.positions;
   const triCount = I.length / 3;
-  const cell = (opt.tileSize ?? 0.15) * 0.6;
+  const cell = (size) * 0.6;
   const grid = new Map<number, number[]>();
   const cen = new Float32Array(triCount * 3);
   for (let t = 0; t < triCount; t++) {
@@ -122,11 +149,21 @@ export function buildBody(id: string, sdf: SDF, bounds: Bounds, opt: BuildOption
   const tileOfNode = new Int32Array(N.length / 3).fill(-1);
   for (let i = 0; i < N.length / 3; i++) if (tet.isSurface[i]) tileOfNode[i] = nearestTile(N[i * 3], N[i * 3 + 1], N[i * 3 + 2]);
 
-  return {
-    id, tet, surface, visEmbed, tiles, probeSurf, tileSurf,
-    skinTileStart, skinTiles, skinBondStart, skinBonds, tileOfVert, tileOfNode,
-    bounds: b2, buildMs: performance.now() - t0,
-  };
+  return { size, seed, tiles, probeSurf, tileSurf, skinTileStart, skinTiles, skinBondStart, skinBonds, tileOfVert, tileOfNode };
+}
+
+/** Face adjacency of a tet mesh: neighbour across the face opposite each vertex, -1 on the boundary. */
+export function tetNeighbors(T: Uint32Array): Int32Array {
+  const nT = T.length / 4, nbr = new Int32Array(nT * 4).fill(-1);
+  const map = new Map<string, number>();
+  for (let t = 0; t < nT; t++) for (let k = 0; k < 4; k++) {
+    const f = [0, 1, 2, 3].filter((j) => j !== k).map((j) => T[t * 4 + j]).sort((a, b) => a - b);
+    const key = f[0] + ',' + f[1] + ',' + f[2];
+    const o = map.get(key);
+    if (o === undefined) map.set(key, t * 4 + k);
+    else { nbr[t * 4 + k] = o >> 2; nbr[o] = t; map.delete(key); }
+  }
+  return nbr;
 }
 
 function gkey(x: number, y: number, z: number, cell: number): number {

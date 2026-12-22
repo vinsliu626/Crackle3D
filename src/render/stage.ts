@@ -159,6 +159,18 @@ export class Stage {
 
   render(): void { this.renderer.render(this.scene, this.camera); }
 
+  /**
+   * Compiles the shaders an object needs to be drawn in this scene, before it is added to it. With
+   * KHR_parallel_shader_compile the browser compiles them off the main thread and this resolves once they are
+   * linked; drawing the object then does not block on compilation. Resolves after `timeoutMs` at the latest.
+   */
+  precompile(obj: THREE.Object3D, timeoutMs = 1500): Promise<void> {
+    let timer = 0;
+    const done = this.renderer.compileAsync(obj, this.camera, this.scene).then(() => {}, () => {});
+    const late = new Promise<void>((resolve) => { timer = window.setTimeout(resolve, timeoutMs); });
+    return Promise.race([done, late]).finally(() => clearTimeout(timer));
+  }
+
   private buildBench(): void {
     // Table: warm pale wood with a subtle procedural grain.
     const wood = new THREE.CanvasTexture(grainCanvas());

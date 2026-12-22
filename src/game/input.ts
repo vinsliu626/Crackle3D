@@ -2,9 +2,11 @@
 // wheel = zoom, Space (or the squeeze button) = two-sided squeeze, Shift-drag = pinch and pull.
 // Touch: one finger press / long-press / rub, two-finger pinch-in = squeeze, pinch-out = stretch,
 // two-finger drag = orbit. Pressure is virtual: it builds while held (pen pressure is used when real).
-import type { World } from '../physics/world';
-import { FingerTool, PinchTool, SqueezeTool, Ray } from '../physics/tools';
+// Gestures are recognised here; the tools themselves run in the physics core, which this controller drives with
+// commands (begin / end) and one [drive, pressure] pair per physics step.
 import type { Stage } from '../render/stage';
+import type { PhysicsClient } from './physics';
+import { Drive, type Ray } from '../physics/protocol';
 
 interface Pt { id: number; x: number; y: number; x0: number; y0: number; t0: number; type: string; pressure: number }
 type Mode = 'idle' | 'paint' | 'press' | 'orbit' | 'pinch' | 'squeeze' | 'two' | 'two-squeeze' | 'two-stretch' | 'two-orbit';
@@ -16,20 +18,14 @@ export class InputController {
   squeezeHeld = false;
   /** Touch-friendly toggle: one finger pinches and pulls instead of pressing. */
   pinchMode = false;
-  /** When set (DIY shell brush), pointer strokes on the toy paint instead of pressing. */
+  /** When set (DIY brush or sculpt), pointer strokes on the toy call it with rest-space points instead of pressing. */
   paint: ((x: number, y: number, z: number) => void) | null = null;
-  private w: World;
-  private hit = new Float64Array(3);
+  private hit = new Float64Array(10);
   private lastPaint = 0;
   enabled = true;
   /** Called on the first user gesture (audio unlock). */
   onFirstGesture: (() => void) | null = null;
   private pts = new Map<number, Pt>();
-  private finger: FingerTool;
-  private finger2: FingerTool;
-  private squeeze: SqueezeTool;
-  private pinchA: PinchTool;
-  private pinchB: PinchTool;
   private holdT = 0;
   private ray: Ray | null = null;
   private ray2: Ray | null = null;
@@ -39,13 +35,7 @@ export class InputController {
   private keySqueeze = false;
   private gestured = false;
 
-  constructor(private canvas: HTMLCanvasElement, private stage: Stage, world: World) {
-    this.w = world;
-    this.finger = new FingerTool(world, 0, 0.24);
-    this.finger2 = new FingerTool(world, 1, 0.24);
-    this.squeeze = new SqueezeTool(world, 2, 3);
-    this.pinchA = new PinchTool(world, 0);
-    this.pinchB = new PinchTool(world, 1);
+  constructor(private canvas: HTMLCanvasElement, private stage: Stage, private phys: PhysicsClient) {
     canvas.style.touchAction = 'none';
     canvas.addEventListener('pointerdown', this.down);
     canvas.addEventListener('pointermove', this.move);
@@ -59,16 +49,13 @@ export class InputController {
     window.addEventListener('blur', () => this.cancelAll());
   }
 
-  /** Re-binds the tools after the world is reloaded with a new recipe or mold. */
-  setWorld(w: World): void {
-    this.cancelAll();
-    this.w = w;
+  /** Current pointer rays for the physics step request (press / pinch use the first, stretch both). */
+  get rays(): [Ray | null, Ray | null] { return [this.ray, this.ray2]; }
 
-    this.finger = new FingerTool(w, 0, 0.24);
-    this.finger2 = new FingerTool(w, 1, 0.24);
-    this.squeeze = new SqueezeTool(w, 2, 3);
-    this.pinchA = new PinchTool(w, 0);
-    this.pinchB = new PinchTool(w, 1);
+  /** Hit test against the toy as last drawn. The core repeats it on its own (at most one frame newer) state. */
+  private hits(ray: Ray): boolean {
+    const w = this.phys.world;
+    return !!w && w.raycast(ray, this.hit) >= 0;
   }
 
   private gesture(): void {
@@ -96,9 +83,9 @@ export class InputController {
     if (this.squeezeHeld || this.keySqueeze) { this.beginSqueeze(); return; }
     if (e.shiftKey || this.pinchMode) {
       const f = this.stage.forward();
-      if (this.pinchA.begin(ray, f[0], f[1], f[2])) { this.mode = 'pinch'; this.ray = ray; this.holdT = 0; return; }
+      if (this.hits(ray)) { this.phys.tool({ op: 'pinchBegin', i: 0, ray, f }); this.mode = 'pinch'; this.ray = ray; this.holdT = 0; return; }
     }
-    if (this.finger.begin(ray)) { this.mode = 'press'; this.ray = ray; this.holdT = 0; return; }
+    if (this.hits(ray)) { this.phys.tool({ op: 'fingerBegin', ray }); this.mode = 'press'; this.ray = ray; this.holdT = 0; return; }
     this.mode = 'orbit';
     this.lastOrbit = { x: e.clientX, y: e.clientY };
   };
@@ -147,31 +134,31 @@ export class InputController {
   private paintAt(ray: Ray, first: boolean): boolean {
     const now = performance.now();
     if (!first && now - this.lastPaint < 40) return true;
-    const d = this.w.raycast(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, this.hit);
-    if (d < 0) return false;
+    if (!this.hits(ray)) return false;
     this.lastPaint = now;
-    this.paint?.(this.hit[0], this.hit[1], this.hit[2]);
+    // Rest-space point (the toy's undeformed shape): paint and sculpt stick to the material, not to where it sags.
+    this.paint?.(this.hit[6], this.hit[7], this.hit[8]);
     return true;
   }
 
   private beginSqueeze(): void {
     const [rx, rz] = this.stage.right();
-    this.squeeze.begin(rx, rz, 0.45);
+    this.phys.tool({ op: 'squeezeBegin', rx, rz, h: 0.45 });
     this.mode = 'squeeze';
     this.holdT = 0;
   }
 
   private endSingle(): void {
-    if (this.mode === 'press') this.finger.end();
-    if (this.mode === 'pinch') this.pinchA.end();
-    if (this.mode === 'squeeze') this.squeeze.end();
+    if (this.mode === 'press') this.phys.tool({ op: 'fingerEnd' });
+    if (this.mode === 'pinch') this.phys.tool({ op: 'pinchEnd', i: 0 });
+    if (this.mode === 'squeeze') this.phys.tool({ op: 'squeezeEnd' });
     this.mode = 'idle';
     this.ray = null;
   }
 
   private beginTwo(): void {
     // A finger already pressing lets go; the two-finger gesture decides what happens next.
-    if (this.mode === 'press') this.finger.end();
+    if (this.mode === 'press') this.phys.tool({ op: 'fingerEnd' });
     const [a, b] = [...this.pts.values()];
     this.d0 = Math.hypot(a.x - b.x, a.y - b.y);
     this.c0x = (a.x + b.x) / 2; this.c0y = (a.y + b.y) / 2;
@@ -194,12 +181,13 @@ export class InputController {
           const [rx, rz] = this.stage.right();
           const sx = b.x - a.x, sy = b.y - a.y;
           const horiz = Math.abs(sx) >= Math.abs(sy);
-          this.squeeze.begin(horiz ? rx : -rz, horiz ? rz : rx, 0.45);
+          this.phys.tool({ op: 'squeezeBegin', rx: horiz ? rx : -rz, rz: horiz ? rz : rx, h: 0.45 });
           this.mode = 'two-squeeze';
         } else {
           const f = this.stage.forward();
-          const okA = this.pinchA.begin(ra, f[0], f[1], f[2]);
-          const okB = this.pinchB.begin(rb, f[0], f[1], f[2]);
+          const okA = this.hits(ra), okB = this.hits(rb);
+          if (okA) this.phys.tool({ op: 'pinchBegin', i: 0, ray: ra, f });
+          if (okB) this.phys.tool({ op: 'pinchBegin', i: 1, ray: rb, f });
           this.ray = ra; this.ray2 = rb;
           this.mode = okA || okB ? 'two-stretch' : 'two-orbit';
         }
@@ -217,8 +205,8 @@ export class InputController {
   }
 
   private endTwo(): void {
-    if (this.mode === 'two-squeeze') this.squeeze.end();
-    if (this.mode === 'two-stretch') { this.pinchA.end(); this.pinchB.end(); }
+    if (this.mode === 'two-squeeze') this.phys.tool({ op: 'squeezeEnd' });
+    if (this.mode === 'two-stretch') { this.phys.tool({ op: 'pinchEnd', i: 0 }); this.phys.tool({ op: 'pinchEnd', i: 1 }); }
     this.mode = this.pts.size ? 'orbit' : 'idle';
     const rest = [...this.pts.values()][0];
     if (rest) this.lastOrbit = { x: rest.x, y: rest.y };
@@ -226,7 +214,7 @@ export class InputController {
   }
 
   cancelAll(): void {
-    this.finger.end(); this.finger2.end(); this.squeeze.end(); this.pinchA.end(); this.pinchB.end();
+    this.phys.tool({ op: 'cancel' });
     this.pts.clear();
     this.mode = 'idle';
     this.keySqueeze = false;
@@ -242,25 +230,16 @@ export class InputController {
     return Math.min(maxP, ramp);
   }
 
-  /** Runs once per fixed physics step, before World.step. */
-  preStep(dt: number): void {
+  /** Runs once per fixed physics step (before it is requested): appends that step's [drive, pressure]. */
+  preStep(dt: number, out: number[]): void {
     switch (this.mode) {
-      case 'press': {
-        this.pressure = this.virtualPressure(dt);
-        this.finger.update(this.ray, this.pressure, dt);
-        break;
-      }
-      case 'pinch': this.pressure = this.virtualPressure(dt, 0.8); this.pinchA.update(this.ray, this.pressure); break;
-      case 'squeeze': this.pressure = this.virtualPressure(dt); this.squeeze.update(this.pressure, dt); break;
-      case 'two-squeeze': this.pressure = this.squeezeP; this.squeeze.update(this.squeezeP, dt); break;
-      case 'two-stretch': this.pressure = 0.5; this.pinchA.update(this.ray, 0.5); this.pinchB.update(this.ray2, 0.5); break;
-      default: {
-        this.pressure = 0;
-        // Let a releasing finger finish lifting off.
-        this.finger.update(null, 0, dt);
-        this.finger2.update(null, 0, dt);
-        this.squeeze.update(0, dt);
-      }
+      case 'press': this.pressure = this.virtualPressure(dt); out.push(Drive.Press, this.pressure); break;
+      case 'pinch': this.pressure = this.virtualPressure(dt, 0.8); out.push(Drive.Pinch, this.pressure); break;
+      case 'squeeze': this.pressure = this.virtualPressure(dt); out.push(Drive.Squeeze, this.pressure); break;
+      case 'two-squeeze': this.pressure = this.squeezeP; out.push(Drive.Squeeze, this.squeezeP); break;
+      case 'two-stretch': this.pressure = 0.5; out.push(Drive.Stretch, 0.5); break;
+      // Idle drive lets a releasing finger finish lifting off.
+      default: this.pressure = 0; out.push(Drive.Idle, 0);
     }
   }
 

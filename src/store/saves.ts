@@ -97,7 +97,8 @@ export function importJSON(text: string): Recipe[] {
 export function shareLink(r: Recipe): string {
   // Long brush histories would make huge links: keep the most recent strokes.
   const lite = cloneRecipe(r);
-  if (lite.shell.strokes.length > 300) lite.shell.strokes = lite.shell.strokes.slice(-300);
+  for (const sh of lite.shells) if (sh.strokes.length > 300) sh.strokes = sh.strokes.slice(-300);
+  if (lite.paint.length > 600) lite.paint = lite.paint.slice(-600);
   const json = JSON.stringify(lite);
   const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(json))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const url = new URL(location.href);

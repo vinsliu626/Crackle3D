@@ -24,6 +24,18 @@ export interface DetachRequest { tiles: number[]; vx: number; vy: number; vz: nu
 export class Shell {
   readonly asset: BodyAsset;
   mat: ResolvedShell;
+  /** Layer index (innermost 0); crack events carry it so audio voices the right material. */
+  readonly layer: number;
+  /** Distance of this layer's inner face from the filler surface (sum of the coated layers below). */
+  bendOffset = 0;
+  /** This layer's share of the skin coupling (combined over layers by the world). */
+  readonly skinW: Float32Array; readonly bendW: Float32Array;
+  /** Set by the world: true where an attached outer layer covers this tile (a covered piece cannot peel). */
+  covered: ((tile: number) => boolean) | null = null;
+  /** Set by the world: adhesion support under a tile, 0..1 (1 = bonded to an intact inner layer). */
+  support: ((tile: number) => number) | null = null;
+  /** Called when a bond breaks (stress transfer to the layer below). */
+  onBreak: ((bond: number) => void) | null = null;
   readonly tileCount: number;
   readonly bondCount: number;
   coated: Uint8Array; thick: Float32Array; color: Float32Array;
@@ -55,9 +67,12 @@ export class Shell {
   private uf: Int32Array;
   private nodeN: Float64Array;
 
-  constructor(asset: BodyAsset, mat: ResolvedShell) {
+  constructor(asset: BodyAsset, mat: ResolvedShell, layer = 0) {
     this.asset = asset;
     this.mat = mat;
+    this.layer = layer;
+    this.skinW = new Float32Array(asset.tet.surfaceEdges.length / 2);
+    this.bendW = new Float32Array(this.skinW.length);
     this.nodeN = new Float64Array(asset.tet.nodes.length);
     const T = asset.tiles, B = T.bonds;
     this.tileCount = T.count; this.bondCount = B.count;
@@ -211,7 +226,8 @@ export class Shell {
     if (!this.skinDirty) return;
     this.skinDirty = false;
     const A = this.asset;
-    const ne = body.skinW.length;
+    const ne = this.skinW.length;
+    void body;
     for (let e = 0; e < ne; e++) {
       let w = 1, th = 0, cnt = 0;
       for (let k = A.skinTileStart[e]; k < A.skinTileStart[e + 1]; k++) {
@@ -221,8 +237,8 @@ export class Shell {
       }
       if (w > 0) for (let k = A.skinBondStart[e]; k < A.skinBondStart[e + 1]; k++) if (this.broken[A.skinBonds[k]]) { w = 0; break; }
       const tm = cnt ? th / cnt : 1;
-      body.skinW[e] = w * tm;
-      body.bendW[e] = w * tm * tm * tm;
+      this.skinW[e] = w * tm;
+      this.bendW[e] = w * tm * tm * tm;
     }
   }
 
@@ -249,7 +265,7 @@ export class Shell {
       const dot = this.tileN[ta] * this.tileN[tb] + this.tileN[ta + 1] * this.tileN[tb + 1] + this.tileN[ta + 2] * this.tileN[tb + 2];
       const ang = Math.acos(Math.max(-1, Math.min(1, dot)));
       const tm = 0.5 * (this.thick[B.a[i]] + this.thick[B.b[i]]);
-      const bend = (0.5 * thick * tm * Math.abs(ang - this.restAngle[i])) / this.restDist[i];
+      const bend = ((this.bendOffset + 0.5 * thick * tm) * Math.abs(ang - this.restAngle[i])) / this.restDist[i];
       const eps = Math.max(en, 0) + mat.compression * Math.max(-en, 0) + bend;
       this.strainPrev[i] = this.strainNow[i];
       this.strainNow[i] = eps;
@@ -312,7 +328,10 @@ export class Shell {
       }
       const size = this.compSize[root];
       const stress = residual * 14 + rub * 0.9 + (overhang / Math.max(area, 1e-6)) * 0.12 * thick * 30 + (pressing ? 0.05 : 0);
-      const strength = mat.adhesion * (0.55 + 0.1 * Math.sqrt(size)) * (0.6 + 0.8 * body.mat.stick);
+      const sup = this.support ? this.support(root) : 0;
+      const grip = sup > 0 ? (1 - sup) * body.mat.stick + sup * (1 - 0.6 * mat.peel) : body.mat.stick;
+      const strength = mat.adhesion * (0.55 + 0.1 * Math.sqrt(size)) * (0.6 + 0.8 * grip);
+      if (this.covered && this.covered(root)) continue;
       if (stress > strength * 0.5) {
         const x = stress / strength - 0.5;
         this.adhesion[root] += x * x * 6 * dt;
@@ -351,13 +370,14 @@ export class Shell {
     for (let k = B.tipStart[i]; k < B.tipStart[i + 1]; k++) {
       const nb = B.tips[k];
       if (this.broken[nb]) tip = true;
-      else this.conc[nb] = Math.min(1.5, this.conc[nb] + 0.75);
+      else this.conc[nb] = Math.min(1.5, this.conc[nb] + this.mat.tipConc);
     }
     // Released elastic energy of the bond ligament, normalized.
     const ligament = B.length[i] * this.mat.thickness;
     const energy = Math.min(1, (eps / crit) * (eps / crit) * ligament * 18 * (this.mat.E / 4e5));
     const m = B.mid;
-    events.crack(tip ? 'CrackPropagation' : 'CrackStart', m[i * 3], m[i * 3 + 1], m[i * 3 + 2], energy, B.length[i]);
+    events.crack(tip ? 'CrackPropagation' : 'CrackStart', m[i * 3], m[i * 3 + 1], m[i * 3 + 2], energy, B.length[i], this.layer);
+    this.onBreak?.(i);
   }
 
   /** Shape-match a tile (root < 0) or a whole piece (all tiles with comp == root). Returns the RMS residual. */

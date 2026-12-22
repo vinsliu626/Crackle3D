@@ -1,38 +1,41 @@
-// Draws one World: the high-density visual filler surface (driven by the tet embedding), the two-layer
-// shell (outer face, inner face and the fracture walls that show its thickness), loose fragments,
-// inclusions, face, accessories and the virtual fingers. Reads simulation buffers; never writes them.
+// Draws one World: the high-density visual filler surface (driven by the tet embedding), the shell layers
+// (shellview.ts: outer face, inner face and the fracture walls of each layer), loose fragments,
+// inclusions, face, accessories and the virtual fingers. Reads simulation buffers (the main-thread mirror of the
+// physics core, or a World directly); never writes them.
 import * as THREE from 'three';
-import type { World } from '../physics/world';
-import { hexRGB } from '../physics/world';
+import type { ToyState } from '../physics/toystate';
+import { hexRGB } from '../physics/materials';
 import { getMold } from '../geometry/molds';
 import { applySSS } from './sss';
-import { shellPattern, fillerColor, lin, mix, RGB } from './patterns';
+import { fillerColor, lin, mix } from './patterns';
+import { ShellLayerView } from './shellview';
+import { FluidView, deepColor } from './fluidview';
+import { inRegion } from '../physics/structure';
 import { GFX } from './stage';
 
 const KIND_COUNT = 8;
 
 export class ToyView {
   readonly group = new THREE.Group();
-  private world: World;
+  private world: ToyState;
   private filler!: THREE.Mesh;
 
   private squash!: Float32Array;
   private nodeJ!: Float32Array;
   private nodeCount!: Float32Array;
-  private top!: THREE.Mesh; private bot!: THREE.Mesh; private walls!: THREE.Mesh;
-  private wallMat!: THREE.MeshPhysicalMaterial;
-  private copyColor!: Float32Array; private baseCopyColor!: Float32Array;
-  private copyTile!: Int32Array;
-  // Wall edges: copy A, copy B, owning tile, bond (or -1), and visibility state.
-  private wA!: Int32Array; private wB!: Int32Array; private wTile!: Int32Array; private wBond!: Int32Array; private wOn!: Uint8Array;
-  private wallPos!: Float32Array; private wallN!: Float32Array;
-  private tileDamage!: Float32Array;
+  /** One view per shell layer, innermost first. */
+  private shells: ShellLayerView[] = [];
+  /** Filling sacs and spilled filling (null when the toy has no fluid). */
+  private fluid: FluidView | null = null;
+  /** Surface colours as made, and how many tets held fluid when they were last tinted. */
+  private baseCol!: Float32Array; private fluidTets = -1;
+  /** Outermost layer's copy -> tile (face and decals ride on it). */
+  private get copyTile(): Int32Array { return this.shells[this.shells.length - 1].copyTile; }
   private inc: (THREE.InstancedMesh | null)[] = [];
   private incIdx: Int32Array[] = [];
   private fingers: THREE.Mesh[] = [];
   private pinchMarks: THREE.Mesh[] = [];
   private anchors: { mesh: THREE.Object3D; vert: number; copy: number; lift: number; spin: number }[] = [];
-  private frame = 0;
   private fingerGeo: THREE.BufferGeometry | null = null;
   private padGeo: THREE.BufferGeometry | null = null;
   /** Small decals on the shell surface (strawberry seeds, galaxy stars): ride on shell copies. */
@@ -44,7 +47,8 @@ export class ToyView {
   private readonly S = new THREE.Vector3();
   private readonly UP = new THREE.Vector3(0, 0, 1);
 
-  constructor(world: World) {
+  /** `xray`: the core is drawn see-through so the sacs inside can be placed and watched (DIY filling step). */
+  constructor(world: ToyState, private readonly xray = false) {
     this.world = world;
     this.build();
   }
@@ -63,11 +67,17 @@ export class ToyView {
     const col = new Float32Array(nv * 3);
     const c1 = hexRGB(r.filler.color), c2 = hexRGB(r.filler.color2);
     const P0 = A.surface.positions;
+    // Core regions that reach the surface show their own colour (same test the solver uses per tet).
+    const regionCol = r.regions.map((q) => hexRGB(q.color));
     for (let v = 0; v < nv; v++) {
-      const c = lin(fillerColor(P0.subarray(v * 3, v * 3 + 3), c1, c2, r.filler.swirl));
+      const x = P0[v * 3], y = P0[v * 3 + 1], z = P0[v * 3 + 2];
+      let base = fillerColor(P0.subarray(v * 3, v * 3 + 3), c1, c2, r.filler.swirl);
+      for (let k = r.regions.length - 1; k >= 0; k--) if (inRegion(r.regions[k], x, y, z, 0, A.bounds)) { base = regionCol[k]; break; }
+      const c = lin(base);
       col[v * 3] = c[0]; col[v * 3 + 1] = c[1]; col[v * 3 + 2] = c[2];
     }
     g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    this.baseCol = col.slice(); this.fluidTets = -1;
     this.squash = new Float32Array(nv);
     g.setAttribute('aSquash', new THREE.BufferAttribute(this.squash, 1).setUsage(THREE.DynamicDrawUsage));
     g.setIndex(new THREE.BufferAttribute(A.surface.indices, 1));
@@ -77,7 +87,7 @@ export class ToyView {
     for (let t = 0; t < w.body.nT; t++) for (let k = 0; k < 4; k++) this.nodeCount[T[t * 4 + k]]++;
 
     const translucent = fb.translucency;
-    const useTransmission = gfx.transmission && translucent > 0.5;
+    const useTransmission = gfx.transmission && translucent > 0.5 && !this.xray;
     const fm = new THREE.MeshPhysicalMaterial({
       vertexColors: true, roughness: fb.roughness, metalness: 0,
       sheen: fb.sheen, sheenRoughness: 0.75, sheenColor: new THREE.Color().setRGB(...lin(mix(c1, [1, 1, 1], 0.5))),
@@ -87,19 +97,27 @@ export class ToyView {
     if (useTransmission) {
       fm.transmission = translucent * 0.85; fm.thickness = 1.2;
       fm.attenuationColor = new THREE.Color().setRGB(...lin(c1)); fm.attenuationDistance = 1.4 - translucent;
+    } else if (this.xray) {
+      fm.transparent = true; fm.opacity = 0.36; fm.depthWrite = false;
     } else if (translucent > 0.5) {
       fm.transparent = true; fm.opacity = 1 - translucent * 0.45;
     }
     applySSS(fm, { amount: 0.2 + translucent * 0.7, tint: new THREE.Color().setRGB(...lin(mix(c1, [1, 0.6, 0.55], 0.35))), wrap: 0.35 + translucent * 0.4, squash: 0.9 - translucent * 0.6 }, true);
 
     this.filler = new THREE.Mesh(g, fm);
-    this.filler.castShadow = true; this.filler.receiveShadow = true;
+    this.filler.castShadow = true; this.filler.receiveShadow = !this.xray;
     this.filler.frustumCulled = false;
     this.filler.renderOrder = 2;
     this.group.add(this.filler);
 
-    // --- Shell ----------------------------------------------------------------------------------
-    this.buildShell();
+    // --- Shell layers ---------------------------------------------------------------------------
+    this.shells = w.layers.map((L, i) => new ShellLayerView(w, L, i === w.layers.length - 1));
+    for (const s of this.shells) for (const m of s.meshes) this.group.add(m);
+    // --- Fillings -------------------------------------------------------------------------------
+    if (w.fluids.length) {
+      this.fluid = new FluidView(w, this.xray || translucent > 0.5);
+      this.group.add(this.fluid.group);
+    }
     // --- Inclusions -----------------------------------------------------------------------------
     this.buildInclusions();
     // --- Face and accessories -------------------------------------------------------------------
@@ -121,93 +139,6 @@ export class ToyView {
       this.pinchMarks.push(m); this.group.add(m);
     }
     this.update();
-  }
-
-  private buildShell(): void {
-    const w = this.world, A = w.asset, T = A.tiles, sh = w.shell, r = w.recipe;
-    const nv = A.surface.positions.length / 3;
-    const cc = sh.copyCount;
-    // (tile, visual vertex) -> copy
-    const copyOf = new Map<number, number>();
-    this.copyTile = new Int32Array(cc);
-    for (let t = 0; t < T.count; t++) for (let k = T.vertStart[t]; k < T.vertStart[t + 1]; k++) { copyOf.set(t * nv + T.verts[k], k); this.copyTile[k] = t; }
-    const I = A.surface.indices;
-    const idx: number[] = [];
-    for (let t = 0; t < T.count; t++) for (let k = T.triStart[t]; k < T.triStart[t + 1]; k++) {
-      const tri = T.tris[k];
-      for (let j = 0; j < 3; j++) idx.push(copyOf.get(t * nv + I[tri * 3 + j])!);
-    }
-    // Colours: painted tile colour through the pattern, sampled per vertex so stripes and grooves run continuously
-    // across tile borders (they only show as edges once the shell actually cracks), then a faint per-tile variation.
-    const mold = getMold(r.mold);
-    const pattern = r.decor.pattern !== 'none' ? r.decor.pattern : mold.pattern;
-    const SP = A.surface.positions, SN = A.surface.normals;
-    this.copyColor = new Float32Array(cc * 3);
-    this.baseCopyColor = new Float32Array(cc * 3);
-    for (let t = 0; t < T.count; t++) {
-      const base: RGB = [sh.color[t * 3], sh.color[t * 3 + 1], sh.color[t * 3 + 2]];
-      const h = ((t * 2654435761) >>> 0) / 4294967296;
-      const v = 0.985 + h * 0.03;
-      for (let k = T.vertStart[t]; k < T.vertStart[t + 1]; k++) {
-        const vi = T.verts[k];
-        const c = lin(shellPattern(pattern, SP.subarray(vi * 3, vi * 3 + 3), SN.subarray(vi * 3, vi * 3 + 3), base, A.bounds, h));
-        for (let j = 0; j < 3; j++) this.baseCopyColor[k * 3 + j] = c[j] * v;
-      }
-    }
-    this.copyColor.set(this.baseCopyColor);
-    const sb = w.shellMat.base;
-    const sm = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: sb.roughness, clearcoat: sb.clearcoat, clearcoatRoughness: 0.06, ior: 1.5, specularIntensity: 0.9 });
-    // Candy glass (caramel, wax) is see-through, more so when thin: the filler shows through the intact shell.
-    const see = Math.min(0.5, Math.max(0, (sb.translucency - 0.25) * 1.3)) * (1 - 0.45 * r.shell.sliders.thickness);
-    if (see > 0.01) { sm.transparent = true; sm.opacity = 1 - see; }
-    applySSS(sm, { amount: 0.15 + sb.translucency * 0.6, tint: new THREE.Color(1, 0.86, 0.8), wrap: 0.25, squash: 0 }, false);
-
-    const colorAttr = new THREE.BufferAttribute(this.copyColor, 3).setUsage(THREE.DynamicDrawUsage);
-    const index = new THREE.BufferAttribute(new Uint32Array(idx), 1);
-    const gt = new THREE.BufferGeometry();
-    gt.setAttribute('position', new THREE.BufferAttribute(w.shellTop, 3).setUsage(THREE.DynamicDrawUsage));
-    gt.setAttribute('normal', new THREE.BufferAttribute(w.shellN, 3).setUsage(THREE.DynamicDrawUsage));
-    gt.setAttribute('color', colorAttr);
-    gt.setIndex(index);
-    this.top = new THREE.Mesh(gt, sm);
-    const gb = new THREE.BufferGeometry();
-    gb.setAttribute('position', new THREE.BufferAttribute(w.shellBot, 3).setUsage(THREE.DynamicDrawUsage));
-    gb.setAttribute('normal', gt.getAttribute('normal'));
-    gb.setAttribute('color', colorAttr);
-    gb.setIndex(index);
-    const bm = sm.clone();
-    bm.transparent = false; bm.opacity = 1;
-    bm.side = THREE.BackSide; bm.clearcoat = 0; bm.roughness = Math.min(1, sb.roughness + 0.3);
-    applySSS(bm, { amount: 0.2, tint: new THREE.Color(1, 0.9, 0.85), wrap: 0.3, squash: 0 }, false);
-    this.bot = new THREE.Mesh(gb, bm);
-    // Fracture walls along every tile border; collapsed until the border actually opens.
-    const ne = T.edgeStart[T.count];
-    this.wA = new Int32Array(ne); this.wB = new Int32Array(ne); this.wTile = new Int32Array(ne); this.wBond = new Int32Array(ne); this.wOn = new Uint8Array(ne);
-    for (let t = 0; t < T.count; t++) for (let e = T.edgeStart[t]; e < T.edgeStart[t + 1]; e++) {
-      this.wA[e] = copyOf.get(t * nv + T.edgeA[e])!; this.wB[e] = copyOf.get(t * nv + T.edgeB[e])!; this.wTile[e] = t; this.wBond[e] = T.edgeBond[e];
-    }
-    this.wallPos = new Float32Array(ne * 4 * 3);
-    this.wallN = new Float32Array(ne * 4 * 3);
-    const wallCol = new Float32Array(ne * 4 * 3);
-    const widx = new Uint32Array(ne * 6);
-    for (let e = 0; e < ne; e++) {
-      const t = this.wTile[e], k = T.vertStart[t];
-      // Freshly broken sugar glass is paler than its surface (micro-fractures scatter light).
-      for (let q = 0; q < 4; q++) for (let j = 0; j < 3; j++) wallCol[(e * 4 + q) * 3 + j] = Math.min(1, this.baseCopyColor[k * 3 + j] * 0.75 + 0.3);
-      const o = e * 4;
-      widx.set([o, o + 1, o + 2, o, o + 2, o + 3], e * 6);
-    }
-    const gw = new THREE.BufferGeometry();
-    gw.setAttribute('position', new THREE.BufferAttribute(this.wallPos, 3).setUsage(THREE.DynamicDrawUsage));
-    gw.setAttribute('normal', new THREE.BufferAttribute(this.wallN, 3).setUsage(THREE.DynamicDrawUsage));
-    gw.setAttribute('color', new THREE.BufferAttribute(wallCol, 3));
-    gw.setIndex(new THREE.BufferAttribute(widx, 1));
-    this.wallMat = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.45, clearcoat: 0.3, side: THREE.DoubleSide });
-    applySSS(this.wallMat, { amount: 0.5, tint: new THREE.Color(1, 0.95, 0.9), wrap: 0.5, squash: 0 }, false);
-    this.walls = new THREE.Mesh(gw, this.wallMat);
-    this.tileDamage = new Float32Array(T.count);
-    for (const m of [this.top, this.bot, this.walls]) { m.castShadow = true; m.receiveShadow = true; m.frustumCulled = false; m.renderOrder = 3; this.group.add(m); }
-    this.top.visible = this.bot.visible = this.walls.visible = w.hasShell;
   }
 
   private buildInclusions(): void {
@@ -259,7 +190,7 @@ export class ToyView {
     const B = A.bounds;
     const cx = (B.min[0] + B.max[0]) / 2, cy = (B.min[1] + B.max[1]) / 2;
     const ex = (B.max[0] - B.min[0]) / 2, ey = (B.max[1] - B.min[1]) / 2;
-    const T = A.tiles;
+    const OA = w.layers[w.layers.length - 1].asset, T = OA.tiles;
     const nearestFront = (fx: number, fy: number) => {
       let best = -1, bs = -Infinity;
       const tx = cx + fx * ex, ty = cy + fy * ey;
@@ -271,7 +202,7 @@ export class ToyView {
       return best;
     };
     const copyOfVert = (v: number) => {
-      const t = A.tileOfVert[v];
+      const t = OA.tileOfVert[v];
       if (t < 0) return -1;
       for (let k = T.vertStart[t]; k < T.vertStart[t + 1]; k++) if (T.verts[k] === v) return k;
       return -1;
@@ -371,7 +302,6 @@ export class ToyView {
   /** Copies simulation state into the GPU buffers. Call once per rendered frame. */
   update(): void {
     const w = this.world, A = w.asset;
-    this.frame++;
     // Compression shading: per-node volume ratio, interpolated with the visual embedding.
     const J = w.body.J, T = w.body.tets, nj = this.nodeJ;
     nj.fill(0);
@@ -388,77 +318,31 @@ export class ToyView {
     fg.getAttribute('normal').needsUpdate = true;
     fg.getAttribute('aSquash').needsUpdate = true;
 
-    if (w.hasShell) {
-      this.top.geometry.getAttribute('position').needsUpdate = true;
-      this.top.geometry.getAttribute('normal').needsUpdate = true;
-      this.bot.geometry.getAttribute('position').needsUpdate = true;
-      this.updateWalls();
-      if (this.frame % 3 === 0) this.updateDamageTint();
-    }
+    if (w.hasShell) for (const s of this.shells) s.update();
+    if (this.fluid) { this.updateWound(); this.fluid.update(); }
     this.updateInclusions();
     this.updateAnchors();
     this.updateSpecks();
     this.updateFingers();
   }
 
-  private updateWalls(): void {
-    const w = this.world, sh = w.shell, bonds = w.asset.tiles.bonds;
-    const top = w.shellTop, bot = w.shellBot, N = w.shellN;
-    const P = this.wallPos, WN = this.wallN;
-    const ne = this.wA.length;
-    let dirty = false;
-    for (let e = 0; e < ne; e++) {
-      const t = this.wTile[e];
-      let on = sh.coated[t] === 1;
-      if (on) {
-        const b = this.wBond[e];
-        if (b >= 0) {
-          const other = bonds.a[b] === t ? bonds.b[b] : bonds.a[b];
-          on = sh.broken[b] === 1 || !sh.coated[other] || sh.attached[t] !== sh.attached[other];
-        }
-      }
-      const o = e * 12;
-      if (!on) {
-        if (this.wOn[e]) { P.fill(0, o, o + 12); this.wOn[e] = 0; dirty = true; }
-        continue;
-      }
-      this.wOn[e] = 1; dirty = true;
-      const a = this.wA[e] * 3, b = this.wB[e] * 3;
-      // quad: top a, top b, bottom b, bottom a
-      P[o] = top[a]; P[o + 1] = top[a + 1]; P[o + 2] = top[a + 2];
-      P[o + 3] = top[b]; P[o + 4] = top[b + 1]; P[o + 5] = top[b + 2];
-      P[o + 6] = bot[b]; P[o + 7] = bot[b + 1]; P[o + 8] = bot[b + 2];
-      P[o + 9] = bot[a]; P[o + 10] = bot[a + 1]; P[o + 11] = bot[a + 2];
-      // Outward wall normal: edge direction x shell normal.
-      const ex = top[b] - top[a], ey = top[b + 1] - top[a + 1], ez = top[b + 2] - top[a + 2];
-      const nx = (N[a] + N[b]), ny = (N[a + 1] + N[b + 1]), nz = (N[a + 2] + N[b + 2]);
-      let wx = ey * nz - ez * ny, wy = ez * nx - ex * nz, wz = ex * ny - ey * nx;
-      const l = Math.hypot(wx, wy, wz) || 1; wx /= l; wy /= l; wz /= l;
-      for (let q = 0; q < 4; q++) { WN[o + q * 3] = wx; WN[o + q * 3 + 1] = wy; WN[o + q * 3 + 2] = wz; }
+  /** Where a tear has reached the surface, the filling shows: those tets hold fluid now. */
+  private updateWound(): void {
+    const w = this.world, comp = w.comp;
+    let n = 0;
+    for (let t = 0; t < comp.length; t++) if (comp[t] >= 0) n++;
+    if (n === this.fluidTets) return;
+    this.fluidTets = n;
+    const attr = this.filler.geometry.getAttribute('color') as THREE.BufferAttribute, C = attr.array as Float32Array, E = w.asset.visEmbed;
+    C.set(this.baseCol);
+    const F = w.fluids, cols = F.map((f) => deepColor(f.color));
+    for (let v = 0; v < E.tet.length; v++) {
+      const c = comp[E.tet[v]];
+      // Only sacs: a fluid core has its own colour everywhere already.
+      if (c < 0 || F[c].capsule < 0) continue;
+      C[v * 3] = cols[c][0]; C[v * 3 + 1] = cols[c][1]; C[v * 3 + 2] = cols[c][2];
     }
-    if (dirty) {
-      this.walls.geometry.getAttribute('position').needsUpdate = true;
-      this.walls.geometry.getAttribute('normal').needsUpdate = true;
-    }
-  }
-
-  /** Stress whitening: bonds accumulating damage turn the sugar pale before they snap. */
-  private updateDamageTint(): void {
-    const w = this.world, sh = w.shell, T = w.asset.tiles, td = this.tileDamage;
-    let changed = false;
-    for (let t = 0; t < T.count; t++) {
-      let d = 0;
-      for (let e = T.edgeStart[t]; e < T.edgeStart[t + 1]; e++) {
-        const b = T.edgeBond[e];
-        if (b >= 0) d = Math.max(d, sh.broken[b] ? 0.55 : sh.damage[b]);
-      }
-      d = Math.min(1, d);
-      if (Math.abs(d - td[t]) < 0.02) continue;
-      td[t] = d; changed = true;
-      const k = d * 0.35;
-      for (let c = T.vertStart[t]; c < T.vertStart[t + 1]; c++) for (let j = 0; j < 3; j++) this.copyColor[c * 3 + j] = this.baseCopyColor[c * 3 + j] * (1 - k) + k;
-    }
-    if (changed) this.top.geometry.getAttribute('color').needsUpdate = true;
+    attr.needsUpdate = true;
   }
 
   private updateInclusions(): void {
@@ -544,6 +428,7 @@ export class ToyView {
   }
 
   private disposeChildren(): void {
+    if (this.fluid) { this.group.remove(this.fluid.group); this.fluid.dispose(); this.fluid = null; }
     this.group.traverse((o) => {
       const m = o as THREE.Mesh;
       if (m.isMesh) {
@@ -555,7 +440,7 @@ export class ToyView {
     // Finger and pad shapes are swapped at runtime, so one of them is not attached to any mesh: free both.
     this.fingerGeo?.dispose(); this.padGeo?.dispose();
     this.group.clear();
-    this.fingers = []; this.pinchMarks = []; this.inc = []; this.incIdx = []; this.anchors = []; this.speck = null;
+    this.fingers = []; this.pinchMarks = []; this.inc = []; this.incIdx = []; this.anchors = []; this.speck = null; this.shells = [];
   }
 
   dispose(): void { this.disposeChildren(); }

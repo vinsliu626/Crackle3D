@@ -49,6 +49,40 @@ export class Grab {
   stretch = 0;
 }
 
+/**
+ * A fluid compartment (filling sac, fluid core): its tets hold their *summed* volume at `target` (the fluid they
+ * contain) instead of each its own, so the fluid can move between them and carries pressure across the sac.
+ * `pressure` is the constraint's force per area (body units), averaged over the substeps of the last step.
+ */
+export class VolumeGroup {
+  tets: Int32Array = new Int32Array(0);
+  nodes: Int32Array = new Int32Array(0);
+  /** Per tet corner: index into nodes (4 per tet). */
+  local: Int32Array = new Int32Array(0);
+  grad: Float64Array = new Float64Array(0);
+  target = 0;
+  /** Compliance per unit volume (1 / bulk modulus). */
+  compliance = 0;
+  volume = 0;
+  pressure = 0;
+  on = true;
+
+  setTets(tets: ArrayLike<number>, T: Uint32Array): void {
+    this.tets = Int32Array.from(tets);
+    const map = new Map<number, number>();
+    const local = new Int32Array(this.tets.length * 4);
+    for (let k = 0; k < this.tets.length; k++) for (let c = 0; c < 4; c++) {
+      const i = T[this.tets[k] * 4 + c];
+      let j = map.get(i);
+      if (j === undefined) { j = map.size; map.set(i, j); }
+      local[k * 4 + c] = j;
+    }
+    this.nodes = Int32Array.from(map.keys());
+    this.local = local;
+    this.grad = new Float64Array(this.nodes.length * 3);
+  }
+}
+
 export class SoftBody {
   readonly n: number;
   readonly nT: number;
@@ -90,11 +124,31 @@ export class SoftBody {
   private clQ: Float64Array;
   private skinRestX: Float64Array;
   private goal: Float64Array; private goalW: Float64Array;
+  /** Base (first) material; per-tet materials live in mats / tetMat. */
   mat: ResolvedFiller;
+  /** Material table and per-tet material index (blends, soft bands, regions, fluid sacs). */
+  mats: ResolvedFiller[] = [];
+  tetMat: Uint8Array;
+  /** Per-edge material (first incident tet) and stiffness k = 2.4 mu (mean over incident tets of differing materials). */
+  edgeMat: Uint8Array; private eK: Float64Array;
+  /** Per-tet bulk (Lamé lambda) and per-node material (damping). */
+  private tLam: Float64Array; nodeMat: Uint8Array;
+  /** Tets whose volume follows a fluid content (fluid.ts) instead of the viscoelastic rest state. */
+  fluidTet: Uint8Array;
+  /** Live tets (a cut removes tets: their constraints stop acting) and live edges (at least one live tet). */
+  tetAlive: Uint8Array; edgeOn: Uint8Array;
+  /** Per-node coating rigidity (max over the shell layers covering the node). */
+  nodeRigid: Float64Array;
+  private matDamp: Float64Array = new Float64Array(1);
   totalMass = 0; restVolume = 0;
   floorY = 0;
   contactors: Contactor[] = [];
   grabs: Grab[] = [];
+  /** Fluid compartments (see VolumeGroup). */
+  groups: VolumeGroup[] = [];
+  /** Tets sharing each edge (CSR), built on first use. */
+  private edgeTetStart: Int32Array | null = null;
+  private edgeTetList: Int32Array | null = null;
   /** Global scale of mat friction; per node coefficients live in nodeFriction (shell or bare filler). */
   tableFriction = 1;
   nodeFriction: Float32Array;
@@ -209,6 +263,10 @@ export class SoftBody {
     }
     this.triR = new Float64Array(this.surf.length / 3);
     this.selfR = mesh.spacing * 0.34;
+    this.tetMat = new Uint8Array(this.nT); this.edgeMat = new Uint8Array(nE); this.eK = new Float64Array(nE);
+    this.tLam = new Float64Array(this.nT); this.nodeMat = new Uint8Array(this.n); this.fluidTet = new Uint8Array(this.nT);
+    this.tetAlive = new Uint8Array(this.nT).fill(1); this.edgeOn = new Uint8Array(nE).fill(1);
+    this.nodeRigid = new Float64Array(this.n);
     this.initRest();
     this.setMaterial(mat);
     let fy = Infinity;
@@ -243,12 +301,46 @@ export class SoftBody {
     this.restVolume = vtot;
   }
 
+  /** One material for the whole body. */
   setMaterial(mat: ResolvedFiller): void {
+    this.tetMat.fill(0);
+    this.setMaterials([mat], this.tetMat);
+  }
+
+  /**
+   * Per-tet materials. With a single material every per-element parameter equals the old global one exactly, so a
+   * single-material toy steps bit for bit as before.
+   */
+  setMaterials(mats: ResolvedFiller[], tetMat: Uint8Array): void {
+    const mat = mats[0];
     this.mat = mat;
+    this.mats = mats;
+    if (tetMat !== this.tetMat) this.tetMat.set(tetMat);
+    const TM = this.tetMat;
+    this.matDamp = new Float64Array(mats.length);
+    const nE = this.edges.length / 2;
+    const first = new Int16Array(nE).fill(-1), mixed = new Uint8Array(nE), sum = new Float64Array(nE), cnt = new Uint8Array(nE);
+    for (let t = 0; t < this.nT; t++) {
+      const mi = TM[t];
+      this.tLam[t] = mats[mi].lambda;
+      this.fluidTet[t] = mats[mi].fluid ? 1 : 0;
+      for (let k = 0; k < 6; k++) {
+        const e = this.tetEdges[t * 6 + k];
+        if (first[e] < 0) first[e] = mi; else if (first[e] !== mi) mixed[e] = 1;
+        sum[e] += mats[mi].mu; cnt[e]++;
+      }
+      for (let k = 0; k < 4; k++) this.nodeMat[this.tets[t * 4 + k]] = mi;
+    }
+    for (let e = 0; e < nE; e++) {
+      const mi = first[e] < 0 ? 0 : first[e];
+      this.edgeMat[e] = mi;
+      // Edge springs carry shear and stretch: k = c * mu * L, so the lattice behaves like a continuum of modulus ~mu.
+      this.eK[e] = 2.4 * (mixed[e] ? sum[e] / cnt[e] : mats[mi].mu);
+    }
     this.m.fill(0);
     let total = 0;
     for (let t = 0; t < this.nT; t++) {
-      const mm = Math.abs(this.v00[t]) * mat.density / 4;
+      const mm = Math.abs(this.v00[t]) * mats[TM[t]].density / 4;
       for (let k = 0; k < 4; k++) this.m[this.tets[t * 4 + k]] += mm;
       total += mm * 4;
     }
@@ -293,7 +385,7 @@ export class SoftBody {
   }
 
   /** Shell coupling stiffness. k is membrane stiffness E*t, b the bending stiffness scale. */
-  setSkin(k: number, b: number, rigidity = 0): void { this.skinK = k; this.bendK = b; this.shellRigidity = rigidity; }
+  setSkin(k: number, b: number, rigidity = 0): void { this.skinK = k; this.bendK = b; this.shellRigidity = rigidity; this.nodeRigid.fill(rigidity); }
 
   private updateTriRadius(): void {
     const s = this.surf, x = this.x;
@@ -315,6 +407,7 @@ export class SoftBody {
       const a0 = s / sub, a1 = (s + 1) / sub;
       this.predict(h);
       this.solveTets(h);
+      for (const g of this.groups) if (g.on) this.solveGroup(g, h, s === 0, 1 / sub);
       if (this.skinK > 0) for (let it = 0; it < this.skinIterations; it++) this.solveSkin(h);
       if (this.shellRigidity > 0) for (let it = 0; it < this.rigidityPasses; it++) this.solveShellRigidity();
       for (const c of this.contactors) if (c.active) this.solveContactor(c, h, a0, a1, sub);
@@ -337,10 +430,12 @@ export class SoftBody {
 
   private predict(h: number): void {
     const x = this.x, xp = this.xp, v = this.v;
-    const damp = Math.exp(-this.mat.damping * h);
+    const md = this.matDamp, nm = this.nodeMat;
+    for (let k = 0; k < md.length; k++) md[k] = Math.exp(-this.mats[k].damping * h);
     const gh = this.gravity * h;
     for (let i = 0; i < this.n; i++) {
       const o = i * 3;
+      const damp = md[nm[i]];
       v[o] *= damp; v[o + 1] = (v[o + 1] - gh) * damp; v[o + 2] *= damp;
       xp[o] = x[o]; xp[o + 1] = x[o + 1]; xp[o + 2] = x[o + 2];
       x[o] += v[o] * h; x[o + 1] += v[o + 1] * h; x[o + 2] += v[o + 2] * h;
@@ -364,10 +459,11 @@ export class SoftBody {
   private solveTets(h: number): void {
     const x = this.x, w = this.w, E = this.edges, T = this.tets;
     const ih2 = 1 / (h * h);
-    // Edge springs carry shear and stretch: k = c * mu * L, so the lattice behaves like a continuum of modulus ~mu.
-    const kE = 2.4 * this.mat.mu;
+    const kEe = this.eK, on = this.edgeOn;
     const nE = E.length / 2;
     for (let e = 0; e < nE; e++) {
+      if (!on[e]) continue;
+      const kE = kEe[e];
       const a = E[e * 2], b = E[e * 2 + 1];
       const ia = a * 3, ib = b * 3;
       const dx = x[ib] - x[ia], dy = x[ib + 1] - x[ia + 1], dz = x[ib + 2] - x[ia + 2];
@@ -380,9 +476,11 @@ export class SoftBody {
       x[ia] -= w[a] * dx * s; x[ia + 1] -= w[a] * dy * s; x[ia + 2] -= w[a] * dz * s;
       x[ib] += w[b] * dx * s; x[ib + 1] += w[b] * dy * s; x[ib + 2] += w[b] * dz * s;
     }
-    const lam = this.mat.lambda;
+    const tLam = this.tLam, alive = this.tetAlive;
     const nT = this.nT;
     for (let t = 0; t < nT; t++) {
+      if (!alive[t]) continue;
+      const lam = tLam[t];
       const i0 = T[t * 4] * 3, i1 = T[t * 4 + 1] * 3, i2 = T[t * 4 + 2] * 3, i3 = T[t * 4 + 3] * 3;
       const w0 = w[i0 / 3], w1 = w[i1 / 3], w2 = w[i2 / 3], w3 = w[i3 / 3];
       const e1x = x[i1] - x[i0], e1y = x[i1 + 1] - x[i0 + 1], e1z = x[i1 + 2] - x[i0 + 2];
@@ -409,6 +507,80 @@ export class SoftBody {
       x[i2] += w2 * g2x * dl; x[i2 + 1] += w2 * g2y * dl; x[i2 + 2] += w2 * g2z * dl;
       x[i3] += w3 * g3x * dl; x[i3 + 1] += w3 * g3y * dl; x[i3 + 2] += w3 * g3z * dl;
     }
+  }
+
+  /** One XPBD pass of a compartment's summed-volume constraint. */
+  private solveGroup(g: VolumeGroup, h: number, first: boolean, share: number): void {
+    const x = this.x, w = this.w, T = this.tets, G = g.grad, L = g.local, N = g.nodes;
+    G.fill(0);
+    let V = 0;
+    for (let k = 0; k < g.tets.length; k++) {
+      const t = g.tets[k];
+      if (!this.tetAlive[t]) continue;
+      const i0 = T[t * 4] * 3, i1 = T[t * 4 + 1] * 3, i2 = T[t * 4 + 2] * 3, i3 = T[t * 4 + 3] * 3;
+      const e1x = x[i1] - x[i0], e1y = x[i1 + 1] - x[i0 + 1], e1z = x[i1 + 2] - x[i0 + 2];
+      const e2x = x[i2] - x[i0], e2y = x[i2 + 1] - x[i0 + 1], e2z = x[i2 + 2] - x[i0 + 2];
+      const e3x = x[i3] - x[i0], e3y = x[i3 + 1] - x[i0 + 1], e3z = x[i3 + 2] - x[i0 + 2];
+      const g1x = (e2y * e3z - e2z * e3y) / 6, g1y = (e2z * e3x - e2x * e3z) / 6, g1z = (e2x * e3y - e2y * e3x) / 6;
+      const g2x = (e3y * e1z - e3z * e1y) / 6, g2y = (e3z * e1x - e3x * e1z) / 6, g2z = (e3x * e1y - e3y * e1x) / 6;
+      const g3x = (e1y * e2z - e1z * e2y) / 6, g3y = (e1z * e2x - e1x * e2z) / 6, g3z = (e1x * e2y - e1y * e2x) / 6;
+      V += e1x * g1x + e1y * g1y + e1z * g1z;
+      const l0 = L[k * 4] * 3, l1 = L[k * 4 + 1] * 3, l2 = L[k * 4 + 2] * 3, l3 = L[k * 4 + 3] * 3;
+      G[l0] -= g1x + g2x + g3x; G[l0 + 1] -= g1y + g2y + g3y; G[l0 + 2] -= g1z + g2z + g3z;
+      G[l1] += g1x; G[l1 + 1] += g1y; G[l1 + 2] += g1z;
+      G[l2] += g2x; G[l2 + 1] += g2y; G[l2 + 2] += g2z;
+      G[l3] += g3x; G[l3 + 1] += g3y; G[l3 + 2] += g3z;
+    }
+    let wsum = 0;
+    for (let j = 0; j < N.length; j++) { const wi = w[N[j]]; wsum += wi * (G[j * 3] * G[j * 3] + G[j * 3 + 1] * G[j * 3 + 1] + G[j * 3 + 2] * G[j * 3 + 2]); }
+    const alpha = g.compliance * Math.max(1e-9, g.target);
+    const denom = wsum + alpha / (h * h);
+    if (first) g.pressure = 0;
+    g.volume = V;
+    if (denom < 1e-14) return;
+    const dl = -(V - g.target) / denom;
+    for (let j = 0; j < N.length; j++) {
+      const i = N[j] * 3, wi = w[N[j]];
+      x[i] += wi * G[j * 3] * dl; x[i + 1] += wi * G[j * 3 + 1] * dl; x[i + 2] += wi * G[j * 3 + 2] * dl;
+    }
+    g.pressure += (dl / (h * h)) * share;
+  }
+
+  /**
+   * Changes one tet's material in place (a sac tearing through the core: the torn tet now holds fluid). Its own
+   * volume stiffness, fluid flag and the stiffness of its six edges (mean over the tets sharing each edge) follow.
+   * `lambda` overrides the material's bulk (fluid tets in a compartment are nearly free in volume).
+   */
+  setTetMaterial(t: number, mi: number, lambda?: number): void {
+    const mats = this.mats;
+    this.tetMat[t] = mi;
+    this.tLam[t] = lambda ?? mats[mi].lambda;
+    this.fluidTet[t] = mats[mi].fluid ? 1 : 0;
+    if (!this.edgeTetStart) this.buildEdgeTets();
+    const S = this.edgeTetStart!, Lst = this.edgeTetList!;
+    for (let k = 0; k < 6; k++) {
+      const e = this.tetEdges[t * 6 + k];
+      let sum = 0, cnt = 0, mixed = false, m0 = -1;
+      for (let q = S[e]; q < S[e + 1]; q++) {
+        const u = Lst[q], mu = this.tetMat[u];
+        if (m0 < 0) m0 = mu; else if (m0 !== mu) mixed = true;
+        sum += mats[mu].mu; cnt++;
+      }
+      this.edgeMat[e] = Math.max(0, m0);
+      this.eK[e] = 2.4 * (mixed ? sum / cnt : mats[Math.max(0, m0)].mu);
+    }
+  }
+
+  /** Sets a tet's own volume stiffness (fluid tets of a compartment get a small one). */
+  setTetLambda(t: number, lambda: number): void { this.tLam[t] = lambda; }
+
+  private buildEdgeTets(): void {
+    const nE = this.edges.length / 2, cnt = new Int32Array(nE + 1);
+    for (let k = 0; k < this.tetEdges.length; k++) cnt[this.tetEdges[k] + 1]++;
+    for (let e = 0; e < nE; e++) cnt[e + 1] += cnt[e];
+    const list = new Int32Array(this.tetEdges.length), fill = cnt.slice();
+    for (let t = 0; t < this.nT; t++) for (let k = 0; k < 6; k++) { const e = this.tetEdges[t * 6 + k]; list[fill[e]++] = t; }
+    this.edgeTetStart = cnt; this.edgeTetList = list;
   }
 
   private solveSkin(h: number): void {
@@ -488,10 +660,11 @@ export class SoftBody {
         gw[node] += 1;
       }
     }
-    const beta = this.shellRigidity;
+    const NR = this.nodeRigid;
     for (let k = 0; k < sn.length; k++) {
       const i = sn[k];
       if (gw[i] <= 0) continue;
+      const beta = NR[i];
       const o = i * 3, inv = 1 / gw[i];
       x[o] += (goal[o] * inv - x[o]) * beta;
       x[o + 1] += (goal[o + 1] * inv - x[o + 1]) * beta;
@@ -764,10 +937,14 @@ export class SoftBody {
    * Plastic flow moves the reference itself once strain passes the yield strain.
    */
   private viscoelastic(dt: number): void {
-    const mat = this.mat, x = this.x, E = this.edges;
-    const kc = 1 - Math.exp(-mat.creep * dt), relax = mat.relax;
-    const kr = 1 - Math.exp(-mat.recover * dt);
-    const kp = 1 - Math.exp(-mat.plastic * dt);
+    const x = this.x, E = this.edges, M = this.mats, nm = M.length;
+    const KC = VE_KC.length >= nm ? VE_KC : (VE_KC = new Float64Array(nm * 2));
+    const KR = VE_KR.length >= nm ? VE_KR : (VE_KR = new Float64Array(nm * 2));
+    const KP = VE_KP.length >= nm ? VE_KP : (VE_KP = new Float64Array(nm * 2));
+    for (let k = 0; k < nm; k++) {
+      KC[k] = 1 - Math.exp(-M[k].creep * dt); KR[k] = 1 - Math.exp(-M[k].recover * dt); KP[k] = 1 - Math.exp(-M[k].plastic * dt);
+    }
+    const EM = this.edgeMat, TMt = this.tetMat, fluid = this.fluidTet;
     const nE = E.length / 2;
     for (let e = 0; e < nE; e++) {
       const a = E[e * 2] * 3, b = E[e * 2 + 1] * 3;
@@ -775,6 +952,7 @@ export class SoftBody {
       const ref = this.e0[e], orig = this.e00[e];
       const s = l / ref - 1;
       this.eStrain[e] = s;
+      const mi = EM[e], kc = KC[mi], kr = KR[mi], kp = KP[mi], relax = M[mi].relax, ys = M[mi].yieldStrain;
       let r = this.eRest[e];
       const ex = l - this.eMade[e];
       const wc = kc * Math.min(1, Math.max(0, (Math.abs(ex) / ref - CREEP_ONSET) / CREEP_RAMP));
@@ -782,8 +960,8 @@ export class SoftBody {
       // at the recovery rate, so a slow foam keeps its dent and rises back over seconds.
       const tgt = ref + ex * relax;
       r += (tgt - r) * (Math.abs(tgt - ref) > Math.abs(r - ref) ? wc : kr) + (ref - r) * kr;
-      if (kp > 0 && Math.abs(s) > mat.yieldStrain) {
-        const f = kp * Math.min(1, (Math.abs(s) - mat.yieldStrain) / Math.max(0.05, mat.yieldStrain));
+      if (kp > 0 && Math.abs(s) > ys) {
+        const f = kp * Math.min(1, (Math.abs(s) - ys) / Math.max(0.05, ys));
         const nr = Math.min(orig * 1.5, Math.max(orig * 0.6, ref + (r - ref) * f));
         // The flowed shape becomes the new unloaded shape: excess strain is measured from it from now on.
         this.eMade[e] += nr - ref;
@@ -803,13 +981,16 @@ export class SoftBody {
       let st = 0;
       for (let k = 0; k < 6; k++) st = Math.max(st, Math.abs(this.eStrain[this.tetEdges[t * 6 + k]]));
       this.strain[t] = st;
+      // A fluid tet's volume is its fluid content (fluid.ts sets vRest / v0).
+      if (fluid[t]) continue;
+      const mi = TMt[t], kc = KC[mi], kr = KR[mi], kp = KP[mi], relax = M[mi].relax;
       let r = this.vRest[t];
       const exV = V - this.vMade[t];
       const wc = kc * Math.min(1, Math.max(0, (Math.abs(exV) / ref - CREEP_ONSET) / CREEP_RAMP));
       const tgtV = ref + exV * relax;
       if (V > 0) r += (tgtV - r) * (Math.abs(tgtV - ref) > Math.abs(r - ref) ? wc : kr);
       r += (ref - r) * kr;
-      if (kp > 0 && Math.abs(V / ref - 1) > mat.yieldStrain) {
+      if (kp > 0 && Math.abs(V / ref - 1) > M[mi].yieldStrain) {
         const nr = Math.min(orig * 1.4, Math.max(orig * 0.6, ref + (r - ref) * kp));
         this.vMade[t] += nr - ref;
         this.v0[t] = nr;
@@ -878,6 +1059,7 @@ export class SoftBody {
 }
 
 const TMP = new Float64Array(6);
+let VE_KC = new Float64Array(8), VE_KR = new Float64Array(8), VE_KP = new Float64Array(8);
 const TMP9a = new Float64Array(9), TMP9b = new Float64Array(9);
 
 function cellKey(i: number, j: number, k: number): number {

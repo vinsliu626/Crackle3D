@@ -7,7 +7,7 @@ import { asset, recipe, World, FingerTool, _rayTo as rayTo } from './helpers';
 import { AudioEngine } from '../src/audio/engine';
 
 const CTX: VoiceCtx = { shell: 'sugar', filler: 'foam', hardness: 0.5, thickness: 0.5, wet: 0.2, soft: 0.5 };
-const ev = (type: PhysEventType, p: Partial<PhysEvent> = {}): PhysEvent => ({ type, x: 0, y: 1, z: 0, energy: 0.5, size: 0.1, speed: 2, surface: 1, time: 0, ...p });
+const ev = (type: PhysEventType, p: Partial<PhysEvent> = {}): PhysEvent => ({ type, x: 0, y: 1, z: 0, energy: 0.5, size: 0.1, speed: 2, surface: 1, mat: 0, time: 0, ...p });
 const pan = (x: number) => Math.max(-1, Math.min(1, x));
 const seq = () => { let s = 1; return () => ((s = (s * 16807) % 2147483647) / 2147483647); };
 
@@ -80,5 +80,26 @@ describe('audio director', () => {
     }
     expect(kinds.has('crack')).toBe(true);
     expect(kinds.has('tap') || kinds.has('puff')).toBe(true);
+  });
+
+  it('fillings have their own voices: jam squelches, beads rattle, air hisses; a bigger sac pops lower', () => {
+    const c: VoiceCtx = { ...CTX, fillings: ['jam', 'grain', 'air', 'milk', 'honey'] };
+    const one = (e: PhysEvent) => new Director().plan([e], 1, 1, c, pan, () => 0.5)[0];
+    expect(['jam', 'grain', 'air'].map((_, m) => one(ev('Spill', { mat: m, surface: 0 })).kind)).toEqual(['ooze', 'rattle', 'hiss']);
+    expect(one(ev('FluidImpact', { mat: 0 })).kind).toBe('splat');
+    expect(one(ev('FluidImpact', { mat: 1 })).kind).toBe('rattle');
+    expect(one(ev('SacBurst', { mat: 0 })).kind).toBe('burst');
+    expect(one(ev('SacBurst', { mat: 0, size: 0.9 })).rate).toBeLessThan(one(ev('SacBurst', { mat: 0, size: 0.05 })).rate);
+    // Honey drips lower and duller than milk.
+    expect(one(ev('FluidImpact', { mat: 4 })).rate).toBeLessThan(one(ev('FluidImpact', { mat: 3 })).rate);
+    expect(one(ev('FluidImpact', { energy: 0.9 })).gain).toBeGreaterThan(one(ev('FluidImpact', { energy: 0.1 })).gain);
+  });
+
+  it('a gushing sac is rationed: one second of outflow stays within the budget', () => {
+    const d = new Director(), c: VoiceCtx = { ...CTX, fillings: ['jam'] };
+    let n = 0;
+    for (let k = 0; k < 60; k++) n += d.plan([ev('Spill', { surface: 0 })], 1, 1 + k / 60, c, pan, seq()).length;
+    expect(n).toBeGreaterThan(8);
+    expect(n).toBeLessThanOrEqual(BUDGET.flow * 2 + 1);
   });
 });

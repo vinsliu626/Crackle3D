@@ -6,3 +6,4 @@ playwright-report/
 *.log
 captures/tmp/
 e2e/.out/
+tests/.fluid-log.txt

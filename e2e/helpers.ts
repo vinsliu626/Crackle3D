@@ -5,9 +5,13 @@ export const RESULTS = 'e2e/results';
 mkdirSync(`${RESULTS}/molds`, { recursive: true });
 
 export interface Stats {
-  fps: number; frameMs: number; physMs: number; stepsPerSec: number; droppedMs: number; scale: number; quality: string;
+  fps: number; frameMs: number; physMs: number; mainMs: number; stepsPerSec: number; droppedMs: number; scale: number; quality: string;
+  /** Where the simulation runs: 'worker' (default) or 'main' (?physics=main). */
+  physics: string;
   cracks: number; detached: number; frags: number; volumeRatio: number; deformation: number; stepMs: number; shellMs: number; fragMs: number;
   events: Record<string, number>;
+  /** Spilled filling particles on screen, and every filling sac's state. */
+  particles: number; sacs: { load: number; fill: number; burst: boolean; open: boolean; merged: boolean }[];
 }
 
 type Probe = {
