@@ -142,6 +142,19 @@ export function fitBounds(sdf: SDF, b: Bounds, step = 0.05): { bounds: Bounds; c
   return { bounds: out, clipped };
 }
 
+/** Pulls the faces of the box in to a shape that was cut down (the fill level and the camera go by the box). */
+function tighten(sdf: SDF, b: Bounds, step = 0.04, n = 28): Bounds {
+  const out: Bounds = { min: [...b.min], max: [...b.max] } as Bounds;
+  for (let axis = 0; axis < 3; axis++) for (let side = 0; side < 2; side++) {
+    // A sample speaks for half a cell around it.
+    const u = (axis + 1) % 3, v = (axis + 2) % 3, cell = 0.5 * Math.hypot(out.max[u] - out.min[u], out.max[v] - out.min[v]) / n;
+    for (let guard = 0; guard < 60 && out.max[axis] - out.min[axis] > 0.4 && faceMin(sdf, out, axis, side, n) > step + cell; guard++) {
+      if (side) out.max[axis] -= step; else out.min[axis] += step;
+    }
+  }
+  return out;
+}
+
 /** SDF of an axis-aligned box. */
 function boxSDF(b: Bounds): SDF {
   const c = [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2), h = [0, 1, 2].map((i) => (b.max[i] - b.min[i]) / 2);
@@ -216,6 +229,12 @@ export function compileMold(spec: MoldSpec): CompiledMold {
     sdf = blur(sdf, e.round * 0.16);
     for (let i = 0; i < 3; i++) { b.min[i] -= 0.05; b.max[i] += 0.05; }
   }
+  // Knife: flat cuts, in the shape as it stands on the mat.
+  if (e.cuts.length) {
+    const base = sdf, C = e.cuts;
+    sdf = (x, y, z) => { let d = base(x, y, z); for (const c of C) d = Math.max(d, x * c.nx + y * c.ny + z * c.nz - c.d); return d; };
+    b = tighten(sdf, b);
+  }
   // Pour level: an under-filled mold makes a toy cut flat at the level the mix reached.
   if (e.fill < 0.999) {
     const base = sdf, top = b.min[1] + (b.max[1] - b.min[1]) * e.fill;
@@ -246,14 +265,14 @@ export function compileMold(spec: MoldSpec): CompiledMold {
 /** Whether a preset spec carries edits (an unedited preset compiles to exactly the preset). */
 function isEdited(spec: MoldSpec): boolean {
   const e = spec.edit;
-  return !!(e.parts.length || e.bumps.length || e.sx !== 1 || e.sy !== 1 || e.sz !== 1 || e.round > 0 || e.fill < 0.999);
+  return !!(e.parts.length || e.bumps.length || e.cuts.length || e.sx !== 1 || e.sy !== 1 || e.sz !== 1 || e.round > 0 || e.fill < 0.999);
 }
 
 /** Cache key of a spec (preset molds without edits keep their plain id). */
 export function moldKey(spec: MoldSpec): string {
   const e = spec.edit;
   if (spec.mold !== 'custom' && !isEdited(spec)) return spec.mold;
-  const s = JSON.stringify({ m: spec.mold, sx: e.sx, sy: e.sy, sz: e.sz, r: e.round, d: e.depth, p: e.parts, b: e.bumps, o: spec.mold === 'custom' ? e.outline : [], s: e.sym, f: e.fill });
+  const s = JSON.stringify({ m: spec.mold, sx: e.sx, sy: e.sy, sz: e.sz, r: e.round, d: e.depth, p: e.parts, b: e.bumps, c: e.cuts, o: spec.mold === 'custom' ? e.outline : [], s: e.sym, f: e.fill });
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
   return `${spec.mold}~${(h >>> 0).toString(36)}`;

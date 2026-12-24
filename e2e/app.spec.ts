@@ -60,8 +60,8 @@ test('play: progressive press, rub, two-sided squeeze, pinch-pull, reset', async
   await page.keyboard.up('Space');
   const s2 = await stats(page);
   expect(s2.events.Compression).toBeGreaterThan(s1.events.Compression);
-  // Pinch and pull (button toggle, then drag outwards).
-  await page.getByRole('button', { name: '拉扯' }).click();
+  // Pinch and pull with two fingers from the tool strip, then drag outwards.
+  await page.locator('.toolstrip').getByRole('button', { name: '拉伸' }).click();
   await page.mouse.move(p.x + 10, p.y + 10);
   await page.mouse.down();
   await page.waitForTimeout(200);
@@ -71,7 +71,7 @@ test('play: progressive press, rub, two-sided squeeze, pinch-pull, reset', async
   await page.mouse.up();
   const s3 = await stats(page);
   expect(s3.events.Stretch).toBeGreaterThan(s2.events.Stretch);
-  await page.getByRole('button', { name: '拉扯' }).click();
+  await page.locator('.toolstrip').getByRole('button', { name: '手指按压' }).click();
   // Slow-rebound foam regains its volume after everything lets go.
   await page.waitForTimeout(5000);
   const s3b = await stats(page);
@@ -88,7 +88,7 @@ test('play: progressive press, rub, two-sided squeeze, pinch-pull, reset', async
   noErrors(errors);
 });
 
-test('DIY: full flow mold → filler → filling → decor → demold → shell → finish, saved, survives reload, export/import, share', async ({ page }) => {
+test('DIY: full flow mold → filler → mix → filling → grains → demold → shell → paint → decorations → finish, saved, survives reload, export/import, share', async ({ page }) => {
   const errors = await open(page, '#/diy');
   await page.getByRole('button', { name: '新做一个' }).click();
   await page.getByRole('button', { name: '小熊' }).click();
@@ -100,13 +100,14 @@ test('DIY: full flow mold → filler → filling → decor → demold → shell 
   await page.getByRole('slider', { name: '软硬' }).fill('80');
   await page.waitForTimeout(700);
   await shot(page, '07-diy-filler');
+  await page.getByRole('button', { name: /下一步：搅拌倒模/ }).click();
   await page.getByRole('button', { name: /下一步：包夹心/ }).click();
-  await page.getByRole('button', { name: /下一步：加装饰/ }).click();
+  await page.getByRole('button', { name: /下一步：加颗粒/ }).click();
   await page.getByRole('slider', { name: '亮片' }).fill('70');
   await page.getByRole('slider', { name: '气泡' }).fill('60');
-  await page.getByRole('button', { name: '眨眼' }).click();
   await page.getByRole('button', { name: /下一步：脱模/ }).click();
-  await page.getByRole('button', { name: '脱模', exact: true }).click();
+  await page.getByRole('button', { name: '帮我脱模' }).click();
+  await expect(page.getByRole('button', { name: '重新合上模具' })).toBeVisible();
   await page.getByRole('button', { name: /下一步：裹脆壳/ }).click();
   await page.getByRole('button', { name: '焦糖' }).click();
   await page.getByRole('slider', { name: '厚度' }).fill('70');
@@ -114,7 +115,7 @@ test('DIY: full flow mold → filler → filling → decor → demold → shell 
   await shot(page, '08-diy-shell');
   // Paint mode: take the dipped layer off and coat only where the brush goes (a painted caramel layer).
   await page.getByRole('button', { name: '去掉这层' }).click();
-  await page.getByRole('button', { name: '笔刷关' }).click();
+  await page.locator('.opts').getByRole('button', { name: '刷子', exact: true }).click();
   const p = await toy(page);
   await page.mouse.move(p.x - 50, p.y);
   await page.mouse.down();
@@ -122,6 +123,9 @@ test('DIY: full flow mold → filler → filling → decor → demold → shell 
   await page.mouse.up();
   await page.waitForTimeout(900);
   await shot(page, '09-diy-painted');
+  await page.getByRole('button', { name: /下一步：涂颜色/ }).click();
+  await page.getByRole('button', { name: /下一步：贴装饰/ }).click();
+  await page.getByRole('button', { name: '眨眼' }).click();
   await page.getByRole('button', { name: /下一步：完成/ }).click();
   await page.getByRole('textbox', { name: '名字' }).fill('焦糖小熊测试');
   await page.getByRole('button', { name: '保存到收藏' }).click();
@@ -131,7 +135,8 @@ test('DIY: full flow mold → filler → filling → decor → demold → shell 
   await page.reload();
   await page.waitForFunction(() => window.__crackle?.ready());
   const card = page.locator('.card', { hasText: '焦糖小熊测试' });
-  await expect(card).toBeVisible();
+  // The screens come up after the first toy has been drawn; with other browsers on the graphics card that takes a while.
+  await expect(card).toBeVisible({ timeout: 20_000 });
   await shot(page, '10-collection');
   // Export one toy as JSON, delete it, import it back.
   const [download] = await Promise.all([page.waitForEvent('download'), card.getByRole('button', { name: '导出' }).click()]);
@@ -195,12 +200,19 @@ test('settings: quality and audio settings persist; pure ASMR and endless modes 
   await page.getByRole('button', { name: '高', exact: true }).click();
   await page.getByRole('slider', { name: '音量' }).fill('40');
   await page.getByRole('slider', { name: '音色' }).fill('20');
+  // Every kind of sound has a volume of its own, and it is still there after a reload.
+  await page.getByText('分开调每种声音').click();
+  await page.getByRole('slider', { name: '制作过程' }).fill('0');
+  await page.getByRole('slider', { name: '夹心' }).fill('30');
   await page.getByRole('checkbox').first().check();
   await shot(page, '13-settings');
   await page.reload();
   await page.waitForFunction(() => window.__crackle?.ready());
   await expect(page.getByRole('slider', { name: '音量' })).toHaveValue('40');
   await expect(page.getByRole('slider', { name: '音色' })).toHaveValue('20');
+  await page.getByText('分开调每种声音').click();
+  await expect(page.getByRole('slider', { name: '制作过程' })).toHaveValue('0');
+  await expect(page.getByRole('slider', { name: '夹心' })).toHaveValue('30');
   await page.goto('./#/asmr');
   await page.waitForTimeout(800);
   await expect(page.locator('.topbar')).toHaveCount(0);

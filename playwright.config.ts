@@ -16,6 +16,7 @@ export default defineConfig({
   fullyParallel: false,
   reporter: [['list']],
   use: {
+    actionTimeout: 15_000,
     baseURL: 'http://127.0.0.1:4183/',
     viewport: { width: 1280, height: 800 },
     channel: channel || undefined,

@@ -13,6 +13,8 @@ export type MoldTab = 'preset' | 'shape' | 'draw';
 export interface MoldUi {
   tab: MoldTab;
   sculpt: { on: boolean; dent: boolean; size: number; strength: number; last: [number, number, number] | null };
+  /** The knife is in hand: a line drawn over the toy cuts the mold there. */
+  knife: boolean;
   /** Draw the right half only and mirror it. */
   drawSym: boolean;
 }
@@ -27,14 +29,14 @@ export interface MoldCtx {
   toast(msg: string): void;
 }
 
-export const newMoldUi = (): MoldUi => ({ tab: 'preset', sculpt: { on: false, dent: false, size: 0.26, strength: 0.16, last: null }, drawSym: true });
+export const newMoldUi = (): MoldUi => ({ tab: 'preset', sculpt: { on: false, dent: false, size: 0.26, strength: 0.16, last: null }, knife: false, drawSym: true });
 
 const SHAPES: [PartShape, string][] = [['sphere', '球'], ['ellipsoid', '椭球'], ['box', '圆角方块'], ['cylinder', '圆柱'], ['capsule', '胶囊'], ['torus', '圆环']];
 const REBUILD = 380;
 
 export function moldPanel(ctx: MoldCtx, ui: MoldUi): HTMLElement {
   const r = ctx.recipe();
-  const tabs = seg([['preset', '预设模具'], ['shape', '调整形状'], ['draw', '自己画']] as const, ui.tab, (t) => { ui.tab = t; ui.sculpt.on = false; ctx.rerender(); });
+  const tabs = seg([['preset', '预设模具'], ['shape', '调整形状'], ['draw', '自己画']] as const, ui.tab, (t) => { ui.tab = t; ui.sculpt.on = ui.knife = false; ctx.rerender(); });
   let body: HTMLElement;
   if (ui.tab === 'preset') {
     const box = h('div', { class: 'molds' });
@@ -61,6 +63,11 @@ function shapeTab(ctx: MoldCtx, ui: MoldUi, r: Recipe): HTMLElement {
     slider('圆润', e.round, (v) => ctx.edit((q) => { q.moldEdit.round = v; }, REBUILD), '把棱角和缝隙磨圆'),
     range('倒模量', e.fill, 0.35, 1, (v) => ctx.edit((q) => { q.moldEdit.fill = v; }, REBUILD), (v) => `${Math.round(v * 100)}%`, '没倒满的模具，捏捏顶上是平的'),
     toggleRow('左右对称（雕刻和拼接对两边都生效）', e.sym, (v) => ctx.edit((q) => { q.moldEdit.sym = v; }, REBUILD)),
+    h('h3', null, '切割刀'),
+    h('p', { class: 'small' }, ui.knife ? '按住鼠标或手指，从捏捏的一边划到另一边：顺着你看的方向一刀切平，小的那块掉下来。' : '拿起刀，在捏捏上划一条线就切掉一块。'),
+    h('div', { class: 'row' },
+      h('button', { class: 'chip' + (ui.knife ? ' on' : ''), 'aria-pressed': String(ui.knife), onclick: () => { ui.knife = !ui.knife; sc.on = false; ctx.rerender(); } }, ui.knife ? '放下切割刀' : '拿起切割刀'),
+      e.cuts.length ? h('button', { class: 'chip', onclick: () => { ctx.edit((q) => { q.moldEdit.cuts.pop(); }, 50); ctx.rerender(); } }, `接回最后一刀（${e.cuts.length}）`) : null),
     h('h3', null, '拼接形状'),
     parts,
     e.parts.length < LIMITS.parts ? h('button', { class: 'chip', onclick: () => {
@@ -70,7 +77,7 @@ function shapeTab(ctx: MoldCtx, ui: MoldUi, r: Recipe): HTMLElement {
     h('h3', null, '雕刻'),
     h('p', { class: 'small' }, '打开后在捏捏上点或拖：鼓起或压凹那里的形状（不是按压，是改模具）。'),
     h('div', { class: 'row' },
-      h('button', { class: 'chip' + (sc.on ? ' on' : ''), onclick: () => { sc.on = !sc.on; sc.last = null; ctx.rerender(); } }, sc.on ? '雕刻开' : '雕刻关'),
+      h('button', { class: 'chip' + (sc.on ? ' on' : ''), onclick: () => { sc.on = !sc.on; ui.knife = false; sc.last = null; ctx.rerender(); } }, sc.on ? '雕刻开' : '雕刻关'),
       seg([['up', '鼓起'], ['dent', '压凹']] as const, sc.dent ? 'dent' : 'up', (v) => { sc.dent = v === 'dent'; ctx.rerender(); }),
       e.bumps.length ? h('button', { class: 'chip', onclick: () => { ctx.edit((q) => { q.moldEdit.bumps = []; }, 50); ctx.rerender(); } }, `清除雕刻（${e.bumps.length}）`) : null),
     range('雕刻大小', sc.size, 0.1, 0.5, (v) => { sc.size = v; }),

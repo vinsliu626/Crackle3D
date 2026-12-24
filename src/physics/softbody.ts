@@ -13,9 +13,19 @@ export const GRAVITY = 40;
 /** The mat stiffens with sink depth (doubles every MAT_STIFFEN_DEPTH) and bottoms out at MAT_MAX_SINK. */
 const MAT_STIFFEN_DEPTH = 0.015, MAT_MAX_SINK = 0.06;
 
-/** Kinematic sphere driven by a pointer or tool. Center moves linearly from s to e over a frame. */
+/** Collision shape of a tool: a fingertip or ball, a roller (or an edge, when thin), a flat plate. */
+export const Shape = { Sphere: 0, Capsule: 1, Plate: 2 } as const;
+
+/** Kinematic tool driven by a pointer. Center moves linearly from s to e over a frame. */
 export class Contactor {
   active = false;
+  /** Sphere: `radius`. Capsule: a segment of half length `half` along the unit axis, with `radius` around it.
+   *  Plate: a flat face that pushes along `dir`, `radius` in front of the centre, as wide as `half` all round. */
+  shape: number = Shape.Sphere;
+  half = 0;
+  axX = 1; axY = 0; axZ = 0;
+  /** Not drawn as a finger (rollers, plates and blades have their own model). */
+  hidden = false;
   sx = 0; sy = 0; sz = 0; ex = 0; ey = 0; ez = 0;
   radius = 0.25;
   /** Tangential coupling per substep, 0..1. */
@@ -34,6 +44,29 @@ export class Contactor {
   setFrame(sx: number, sy: number, sz: number, ex: number, ey: number, ez: number) {
     this.sx = sx; this.sy = sy; this.sz = sz; this.ex = ex; this.ey = ey; this.ez = ez;
   }
+  /** A round fingertip again (after a tool with another shape used this contactor). */
+  asSphere(): void { this.shape = Shape.Sphere; this.half = 0; this.hidden = false; }
+  /**
+   * Distance of a point from the tool's core (centre, axis segment, or the plate's middle plane), to compare with
+   * `radius`; Infinity beside a plate. `out` gets the unit direction in which the tool pushes that point.
+   */
+  dist(x: number, y: number, z: number, out?: Float64Array): number {
+    let dx = x - this.cx, dy = y - this.cy, dz = z - this.cz;
+    if (this.shape === Shape.Plate) {
+      const s = dx * this.dirX + dy * this.dirY + dz * this.dirZ;
+      const l2 = dx * dx + dy * dy + dz * dz - s * s;
+      if (l2 > this.half * this.half || s < -this.radius) return Infinity;
+      if (out) { out[0] = this.dirX; out[1] = this.dirY; out[2] = this.dirZ; }
+      return Math.max(0, s);
+    }
+    if (this.shape === Shape.Capsule) {
+      const t = Math.max(-this.half, Math.min(this.half, dx * this.axX + dy * this.axY + dz * this.axZ));
+      dx -= this.axX * t; dy -= this.axY * t; dz -= this.axZ * t;
+    }
+    const d = Math.hypot(dx, dy, dz);
+    if (out) { const i = 1 / (d || 1e-6); out[0] = dx * i; out[1] = dy * i; out[2] = dz * i; }
+    return d;
+  }
 }
 
 /** Attaches surface nodes to a moving target (pinch and pull). Nodes tear off when stretched past their stickiness. */
@@ -45,8 +78,12 @@ export class Grab {
   tx = 0; ty = 0; tz = 0;
   compliance = 2e-5;
   breakDistance = 0.4;
+  /** Per node instead of `breakDistance` (a mold: where its neighbours are off already, a node peels sooner). */
+  limit?: number[];
   released = 0;
   stretch = 0;
+  /** Only holding (a closed mold): not something the player does. */
+  still = false;
 }
 
 /**
@@ -83,15 +120,23 @@ export class VolumeGroup {
   }
 }
 
+/** What a cut replaces or reshapes in the body; copied before the first cut so that a reset puts the uncut toy back. */
+const UNCUT = ['tets', 'edges', 'eRest', 'e0', 'e00', 'eStrain', 'eMade', 'tetEdges', 'surf', 'surfNodes', 'isSurf', 'skinE', 'skinRest', 'skinW',
+  'bendA', 'bendB', 'bendRest', 'bendW', 'edgeMat', 'edgeOn', 'm', 'w', 'nodeMat', 'eK', 'triR', 'clStart', 'clNode', 'clPath', 'clQ', 'clOn',
+  'vRest', 'v0', 'v00', 'vMade', 'D00inv', 'rest', 'skinRestX', 'nodeFriction', 'nodeRigid'] as const;
+type Uncut = { n: number; a: Record<string, { slice(): unknown }>; made0: { e: Float64Array; v: Float64Array } | null };
+
 export class SoftBody {
-  readonly n: number;
+  /** Nodes in use; cuts add nodes, up to `nCap` (the length of the per-node arrays). */
+  n: number;
+  readonly nCap: number;
   readonly nT: number;
   x: Float64Array; xp: Float64Array; v: Float64Array; w: Float64Array; m: Float64Array;
   rest: Float64Array;
-  readonly tets: Uint32Array;
+  tets: Uint32Array;
   /** Unique tet edges and their rest lengths: current (creeps), reference (plastic), original. */
-  readonly edges: Uint32Array; eRest: Float64Array; e0: Float64Array; e00: Float64Array; eStrain: Float32Array;
-  readonly tetEdges: Uint32Array;
+  edges: Uint32Array; eRest: Float64Array; e0: Float64Array; e00: Float64Array; eStrain: Float32Array;
+  tetEdges: Uint32Array;
   /** Tet rest volumes: current (creeps), reference (plastic, bubble loss), original. */
   vRest: Float64Array; v0: Float64Array; v00: Float64Array;
   /** Edge lengths and tet volumes of the settled toy. Creep is driven only by strain beyond this pose. */
@@ -103,11 +148,25 @@ export class SoftBody {
   strain: Float32Array;
   /** Per-tet volume ratio det(F) against the reference rest state. */
   J: Float32Array;
-  readonly surf: Uint32Array;
-  readonly surfNodes: Uint32Array;
-  readonly isSurf: Uint8Array;
-  readonly skinE: Uint32Array; skinRest: Float64Array; skinW: Float32Array;
-  readonly bendA: Int32Array; readonly bendB: Int32Array; bendRest: Float64Array; bendW: Float32Array;
+  /** Boundary triangles: the made surface first (`outerTris` of them, always in the same order), then cut faces. */
+  surf: Uint32Array;
+  outerTris: number;
+  surfNodes: Uint32Array;
+  isSurf: Uint8Array;
+  skinE: Uint32Array; skinRest: Float64Array; skinW: Float32Array;
+  /** Skin edges a cut went through (their coupling stays off). */
+  skinCut: Uint8Array | null = null;
+  /** Facing nodes of a cut (left, right pairs), the direction from left to right, and how far a blade holds them apart. */
+  pairs = new Int32Array(0); private pairN = new Float64Array(0); pairGap = new Float32Array(0);
+  /** Nodes the holding hand keeps (null = all): after a cut it holds the largest piece and the others are free. */
+  held: Uint8Array | null = null;
+  private heldMass = 0;
+  /** Which separate piece each node belongs to (null = one piece): pieces collide with each other. */
+  pieceOf: Int32Array | null = null;
+  /** Stiffness left in each tet (punctures weaken the material they went through); null = all intact. */
+  weak: Float32Array | null = null;
+  private uncut: Uncut | null = null;
+  bendA: Int32Array; bendB: Int32Array; bendRest: Float64Array; bendW: Float32Array;
   skinK = 0; bendK = 0;
   /** Gauss-Seidel passes over the coating per substep. One pass caps any constraint at ~m/h^2; a hard
    *  candy shell needs a few more to be much stiffer than the filler. */
@@ -120,8 +179,8 @@ export class SoftBody {
   shellRigidity = 0;
   rigidityPasses = 1;
   private rings: number;
-  private clStart: Uint32Array; private clNode: Uint32Array; private clPath: Int32Array; private clOn: Uint8Array;
-  private clQ: Float64Array;
+  private clStart!: Uint32Array; private clNode!: Uint32Array; private clPath!: Int32Array; private clOn!: Uint8Array;
+  private clQ!: Float64Array;
   private skinRestX: Float64Array;
   private goal: Float64Array; private goalW: Float64Array;
   /** Base (first) material; per-tet materials live in mats / tetMat. */
@@ -158,7 +217,7 @@ export class SoftBody {
   /** Holding hand: implicit spring-damper on the horizontal centre of mass, with a dead zone. */
   anchor = { on: false, x: 0, z: 0, omega: 40, zeta: 1, dead: 0, fx: 0, fz: 0 };
   /** Holding hand on orientation: implicit angular spring-damper toward the rest orientation. */
-  orient = { on: false, omega: 30, zeta: 1 };
+  orient: { on: boolean; omega: number; zeta: number; target: Float64Array | null } = { on: false, omega: 30, zeta: 1, target: null };
   private orientQ = new Float64Array([0, 0, 0, 1]);
   /** Extra external accelerations (unused by default). */
   gravity = GRAVITY;
@@ -168,24 +227,25 @@ export class SoftBody {
   private hash = new Map<number, number[]>();
   readonly spacing: number;
 
-  constructor(mesh: TetMesh, mat: ResolvedFiller) {
+  /** `extra`: how many nodes cuts may add. */
+  constructor(mesh: TetMesh, mat: ResolvedFiller, extra = 0) {
     this.mat = mat;
     this.spacing = mesh.spacing;
     this.n = mesh.nodes.length / 3;
+    this.nCap = this.n + extra;
     this.nT = mesh.tets.length / 4;
     this.tets = mesh.tets;
-    this.rest = new Float64Array(mesh.nodes);
-    this.x = new Float64Array(mesh.nodes);
-    this.xp = new Float64Array(mesh.nodes);
-    this.v = new Float64Array(this.n * 3);
-    this.w = new Float64Array(this.n);
-    this.m = new Float64Array(this.n);
+    this.rest = new Float64Array(this.nCap * 3); this.rest.set(mesh.nodes);
+    this.x = new Float64Array(this.nCap * 3); this.x.set(mesh.nodes);
+    this.xp = new Float64Array(this.nCap * 3); this.xp.set(mesh.nodes);
+    this.v = new Float64Array(this.nCap * 3);
+    this.w = new Float64Array(this.nCap);
+    this.m = new Float64Array(this.nCap);
     const eset = new Map<number, number>();
     const edges: number[] = [];
     this.tetEdges = new Uint32Array(this.nT * 6);
-    const pairs = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
     for (let t = 0; t < this.nT; t++) {
-      pairs.forEach(([i, j], k) => {
+      PAIRS.forEach(([i, j], k) => {
         const a = this.tets[t * 4 + i], b = this.tets[t * 4 + j];
         const key = Math.min(a, b) * this.n + Math.max(a, b);
         let e = eset.get(key);
@@ -203,11 +263,12 @@ export class SoftBody {
     this.strain = new Float32Array(this.nT);
     this.J = new Float32Array(this.nT).fill(1);
     this.surf = mesh.surface;
+    this.outerTris = mesh.surface.length / 3;
     const sn = new Set<number>();
     for (const s of mesh.surface) sn.add(s);
     this.surfNodes = new Uint32Array([...sn].sort((a, b) => a - b));
-    this.isSurf = new Uint8Array(this.n);
-    this.nodeFriction = new Float32Array(this.n).fill(0.6);
+    this.isSurf = new Uint8Array(this.nCap);
+    this.nodeFriction = new Float32Array(this.nCap).fill(0.6);
     for (const i of this.surfNodes) this.isSurf[i] = 1;
     this.skinE = mesh.surfaceEdges;
     const ne = this.skinE.length / 2;
@@ -220,16 +281,40 @@ export class SoftBody {
       this.bendA[e] = mesh.edgeOpposite[e * 2]; this.bendB[e] = mesh.edgeOpposite[e * 2 + 1];
       this.bendRest[e] = this.bendB[e] >= 0 ? this.dist(this.bendA[e], this.bendB[e]) : 0;
     }
-    const RINGS = SHELL_SM.rings;
-    this.rings = RINGS;
-    // Shape-matching clusters over the surface graph: each surface node and every node within RINGS
-    // edges of it, with the edge path that links them (a member drops out when its path is cracked).
+    this.rings = SHELL_SM.rings;
+    this.buildClusters();
+    this.skinRestX = new Float64Array(this.nCap * 3); this.skinRestX.set(mesh.nodes);
+    this.goal = new Float64Array(this.nCap * 3); this.goalW = new Float64Array(this.nCap);
+    this.triR = new Float64Array(this.surf.length / 3);
+    this.selfR = mesh.spacing * 0.34;
+    this.tetMat = new Uint8Array(this.nT); this.edgeMat = new Uint8Array(nE); this.eK = new Float64Array(nE);
+    this.tLam = new Float64Array(this.nT); this.nodeMat = new Uint8Array(this.nCap); this.fluidTet = new Uint8Array(this.nT);
+    this.tetAlive = new Uint8Array(this.nT).fill(1); this.edgeOn = new Uint8Array(nE).fill(1);
+    this.nodeRigid = new Float64Array(this.nCap);
+    this.initRest();
+    this.setMaterial(mat);
+    let fy = Infinity;
+    for (let i = 0; i < this.n; i++) fy = Math.min(fy, this.x[i * 3 + 1]);
+    this.floorY = 0;
+    // Place the body so its lowest node touches the table.
+    for (let i = 0; i < this.n; i++) { this.x[i * 3 + 1] -= fy; this.rest[i * 3 + 1] -= fy; this.xp[i * 3 + 1] -= fy; }
+    this.updateTriRadius();
+  }
+
+  /**
+   * Shape-matching clusters over the surface graph: each surface node and every node within `rings` edges of it,
+   * with the edge path that links them (a member drops out when its path is cracked). Edges a cut went through link
+   * nothing.
+   */
+  private buildClusters(): void {
+    const RINGS = this.rings, ne = this.skinE.length / 2, cut = this.skinCut;
     {
       const ns = this.surfNodes.length;
       const local = new Int32Array(this.n).fill(-1);
       for (let k = 0; k < ns; k++) local[this.surfNodes[k]] = k;
       const adj: number[][] = Array.from({ length: ns }, () => []);
       for (let e = 0; e < ne; e++) {
+        if (cut && cut[e]) continue;
         const a = this.skinE[e * 2], b = this.skinE[e * 2 + 1];
         adj[local[a]].push(local[b], e); adj[local[b]].push(local[a], e);
       }
@@ -257,24 +342,233 @@ export class SoftBody {
       this.clStart = start; this.clNode = new Uint32Array(nodes); this.clPath = new Int32Array(paths);
       this.clQ = new Float64Array(ns * 4);
       for (let k = 0; k < ns; k++) this.clQ[k * 4 + 3] = 1;
-      this.skinRestX = new Float64Array(mesh.nodes);
-      this.goal = new Float64Array(this.n * 3); this.goalW = new Float64Array(this.n);
       this.clOn = new Uint8Array(nodes.length);
     }
+  }
+
+  // --- Cutting -------------------------------------------------------------------------------------------------
+
+  /**
+   * Takes over a mesh whose nodes a cut has split (cut.ts): `tets` with the new node ids, `src[i]` = the node that
+   * added node `n + i` was split from, `corners` = the boundary triangles as indices into `tets` (the made surface
+   * first, in its old order, then the cut faces), `skinCorners` = per skin edge a, b, c and a, b, d as seen from its
+   * two triangles. Rest lengths, creep and plastic history of every tet go on unchanged; only the connection is gone.
+   */
+  split(tets: Uint32Array, src: ArrayLike<number>, corners: ArrayLike<number>, skinCorners: Int32Array): void {
+    this.saveUncut();
+    const n0 = this.n, n1 = n0 + src.length;
+    if (n1 > this.nCap) throw new Error('split: too many nodes');
+    for (let k = 0; k < src.length; k++) {
+      const i = n0 + k, s = src[k];
+      for (const A of [this.x, this.xp, this.v, this.rest, this.skinRestX]) { A[i * 3] = A[s * 3]; A[i * 3 + 1] = A[s * 3 + 1]; A[i * 3 + 2] = A[s * 3 + 2]; }
+      this.nodeFriction[i] = this.nodeFriction[s]; this.nodeRigid[i] = this.nodeRigid[s];
+    }
+    // Which cluster rotation each surface node had (a fallen half keeps its own).
+    const oldQ = new Map<number, number>();
+    for (let k = 0; k < this.surfNodes.length; k++) oldQ.set(this.surfNodes[k], k);
+    const clQ0 = this.clQ;
+    this.n = n1;
+    this.tets = tets;
+    // Edges: every tet keeps the state of its old edge.
+    const old = { te: this.tetEdges, eRest: this.eRest, e0: this.e0, e00: this.e00, s: this.eStrain, made: this.eMade };
+    const eset = new Map<number, number>(), edges: number[] = [], from: number[] = [];
+    const TE = new Uint32Array(this.nT * 6);
+    for (let t = 0; t < this.nT; t++) for (let k = 0; k < 6; k++) {
+      const a = tets[t * 4 + PAIRS[k][0]], b = tets[t * 4 + PAIRS[k][1]], lo = Math.min(a, b), hi = Math.max(a, b), key = lo * n1 + hi;
+      let e = eset.get(key);
+      if (e === undefined) { e = from.length; eset.set(key, e); edges.push(lo, hi); from.push(old.te[t * 6 + k]); }
+      TE[t * 6 + k] = e;
+    }
+    const nE = from.length, take = (A: Float64Array) => { const B = new Float64Array(nE); for (let e = 0; e < nE; e++) B[e] = A[from[e]]; return B; };
+    this.edges = new Uint32Array(edges); this.tetEdges = TE;
+    this.eRest = take(old.eRest); this.e0 = take(old.e0); this.e00 = take(old.e00); this.eMade = take(old.made);
+    this.eStrain = new Float32Array(nE); for (let e = 0; e < nE; e++) this.eStrain[e] = old.s[from[e]];
+    this.edgeOn = new Uint8Array(nE).fill(1); this.edgeMat = new Uint8Array(nE); this.eK = new Float64Array(nE);
+    this.edgeTetStart = this.edgeTetList = null;
+    this.refreshStiffness();
+    // Surface: the made surface with its new node ids, then the cut faces.
+    this.surf = new Uint32Array(corners.length);
+    for (let i = 0; i < corners.length; i++) this.surf[i] = tets[corners[i]];
+    const sn = new Set<number>(this.surf);
+    this.surfNodes = new Uint32Array([...sn].sort((a, b) => a - b));
+    this.isSurf = new Uint8Array(this.nCap);
+    for (const i of this.surfNodes) this.isSurf[i] = 1;
+    // Skin edges: an edge whose two triangles no longer share it was cut.
+    const ne = this.skinE.length / 2, SE = new Uint32Array(ne * 2), A = new Int32Array(ne), B = new Int32Array(ne), cut = new Uint8Array(ne);
+    for (let e = 0; e < ne; e++) {
+      const q = e * 6, a = tets[skinCorners[q]], b = tets[skinCorners[q + 1]];
+      cut[e] = a !== tets[skinCorners[q + 3]] || b !== tets[skinCorners[q + 4]] ? 1 : 0;
+      SE[e * 2] = a; SE[e * 2 + 1] = b;
+      A[e] = tets[skinCorners[q + 2]]; B[e] = cut[e] ? -1 : tets[skinCorners[q + 5]];
+      if (cut[e]) this.skinW[e] = this.bendW[e] = 0;
+    }
+    this.skinE = SE; this.bendA = A; this.bendB = B; this.skinCut = cut;
+    this.buildClusters();
+    for (let k = 0; k < this.surfNodes.length; k++) {
+      const i = this.surfNodes[k], o = oldQ.get(i >= n0 ? src[i - n0] : i);
+      if (o !== undefined) for (let j = 0; j < 4; j++) this.clQ[k * 4 + j] = clQ0[o * 4 + j];
+    }
     this.triR = new Float64Array(this.surf.length / 3);
-    this.selfR = mesh.spacing * 0.34;
-    this.tetMat = new Uint8Array(this.nT); this.edgeMat = new Uint8Array(nE); this.eK = new Float64Array(nE);
-    this.tLam = new Float64Array(this.nT); this.nodeMat = new Uint8Array(this.n); this.fluidTet = new Uint8Array(this.nT);
-    this.tetAlive = new Uint8Array(this.nT).fill(1); this.edgeOn = new Uint8Array(nE).fill(1);
-    this.nodeRigid = new Float64Array(this.n);
-    this.initRest();
-    this.setMaterial(mat);
-    let fy = Infinity;
-    for (let i = 0; i < this.n; i++) fy = Math.min(fy, this.x[i * 3 + 1]);
-    this.floorY = 0;
-    // Place the body so its lowest node touches the table.
-    for (let i = 0; i < this.n; i++) { this.x[i * 3 + 1] -= fy; this.rest[i * 3 + 1] -= fy; this.xp[i * 3 + 1] -= fy; }
     this.updateTriRadius();
+  }
+
+  private saveUncut(): void {
+    if (this.uncut) return;
+    const a: Uncut['a'] = {}, self = this as unknown as Uncut['a'];
+    for (const k of UNCUT) a[k] = self[k].slice() as { slice(): unknown };
+    this.uncut = { n: this.n, a, made0: this.made0 };
+  }
+
+  /** Puts the uncut mesh back (positions and history are restored by restore()). */
+  unsplit(): void {
+    this.orient.target = null;
+    if (this.weak) { this.weak = null; if (!this.uncut) this.refreshStiffness(); }
+    const u = this.uncut;
+    if (!u) return;
+    this.uncut = null;
+    this.n = u.n;
+    Object.assign(this, u.a);
+    this.made0 = u.made0;
+    this.totalMass = 0;
+    for (let i = 0; i < this.n; i++) this.totalMass += this.m[i];
+    this.edgeTetStart = this.edgeTetList = null;
+    this.skinCut = null; this.held = null; this.heldMass = 0; this.pieceOf = null;
+    this.pairs = new Int32Array(0); this.pairN = new Float64Array(0); this.pairGap = new Float32Array(0);
+  }
+
+  /**
+   * Moves nodes within the material (a cut lines the nodes along it up with the blade): `R0` / `R1` are the made
+   * positions before and after. Every element keeps its strain and history; its rest shape is re-measured.
+   */
+  relocate(nodes: ArrayLike<number>, R0: Float64Array, R1: Float64Array): void {
+    this.saveUncut();
+    const moved = new Uint8Array(this.nCap), T = this.tets, x = this.x, D = TMP9a, G = TMP9b;
+    for (let k = 0; k < nodes.length; k++) moved[nodes[k]] = 1;
+    // Deformation gradient at each moved node (mean of its tets), so that it moves with the material around it.
+    const Fs = new Map<number, Float64Array>();
+    const touched: number[] = [];
+    for (let t = 0; t < this.nT; t++) {
+      const a = T[t * 4], b = T[t * 4 + 1], c = T[t * 4 + 2], d = T[t * 4 + 3];
+      if (!moved[a] && !moved[b] && !moved[c] && !moved[d]) continue;
+      touched.push(t);
+      const i0 = a * 3, i1 = b * 3, i2 = c * 3, i3 = d * 3;
+      for (let r = 0; r < 3; r++) { D[r * 3] = x[i1 + r] - x[i0 + r]; D[r * 3 + 1] = x[i2 + r] - x[i0 + r]; D[r * 3 + 2] = x[i3 + r] - x[i0 + r]; }
+      mul3(D, 0, this.D00inv, t * 9, G, 0);
+      for (const i of [a, b, c, d]) if (moved[i]) {
+        let f = Fs.get(i);
+        if (!f) { f = new Float64Array(10); Fs.set(i, f); }
+        for (let j = 0; j < 9; j++) f[j] += G[j];
+        f[9]++;
+      }
+    }
+    for (const [i, f] of Fs) {
+      const o = i * 3, dx = R1[o] - R0[o], dy = R1[o + 1] - R0[o + 1], dz = R1[o + 2] - R0[o + 2], k = 1 / f[9];
+      const mx = (f[0] * dx + f[1] * dy + f[2] * dz) * k, my = (f[3] * dx + f[4] * dy + f[5] * dz) * k, mz = (f[6] * dx + f[7] * dy + f[8] * dz) * k;
+      x[o] += mx; x[o + 1] += my; x[o + 2] += mz;
+      this.xp[o] += mx; this.xp[o + 1] += my; this.xp[o + 2] += mz;
+      this.rest[o] += dx; this.rest[o + 1] += dy; this.rest[o + 2] += dz;
+      this.skinRestX[o] += dx; this.skinRestX[o + 1] += dy; this.skinRestX[o + 2] += dz;
+    }
+    const len = (R: Float64Array, a: number, b: number) => Math.hypot(R[a * 3] - R[b * 3], R[a * 3 + 1] - R[b * 3 + 1], R[a * 3 + 2] - R[b * 3 + 2]);
+    const E = this.edges;
+    for (let e = 0; e < E.length / 2; e++) {
+      const a = E[e * 2], b = E[e * 2 + 1];
+      if (!moved[a] && !moved[b]) continue;
+      const k = len(R1, a, b) / (len(R0, a, b) || 1);
+      this.eRest[e] *= k; this.e0[e] *= k; this.e00[e] *= k; this.eMade[e] *= k;
+    }
+    for (const t of touched) {
+      const i0 = T[t * 4] * 3, i1 = T[t * 4 + 1] * 3, i2 = T[t * 4 + 2] * 3, i3 = T[t * 4 + 3] * 3;
+      for (let r = 0; r < 3; r++) { D[r * 3] = R0[i1 + r] - R0[i0 + r]; D[r * 3 + 1] = R0[i2 + r] - R0[i0 + r]; D[r * 3 + 2] = R0[i3 + r] - R0[i0 + r]; }
+      const v = det3(D, 0);
+      for (let r = 0; r < 3; r++) { D[r * 3] = R1[i1 + r] - R1[i0 + r]; D[r * 3 + 1] = R1[i2 + r] - R1[i0 + r]; D[r * 3 + 2] = R1[i3 + r] - R1[i0 + r]; }
+      const k = inv3(D, 0, this.D00inv, t * 9) / v;
+      this.vRest[t] *= k; this.v0[t] *= k; this.v00[t] *= k; this.vMade[t] *= k;
+    }
+    const SE = this.skinE;
+    for (let e = 0; e < SE.length / 2; e++) {
+      const a = SE[e * 2], b = SE[e * 2 + 1], c = this.bendA[e], d = this.bendB[e];
+      if (moved[a] || moved[b]) this.skinRest[e] *= len(R1, a, b) / (len(R0, a, b) || 1);
+      if (d >= 0 && (moved[c] || moved[d])) this.bendRest[e] *= len(R1, c, d) / (len(R0, c, d) || 1);
+    }
+  }
+
+  /** The material in these tets is torn up: it keeps only `keep` (0..1) of its stiffness. */
+  weaken(tets: ArrayLike<number>, keep: number): void {
+    if (!this.weak) this.weak = new Float32Array(this.nT).fill(1);
+    for (let k = 0; k < tets.length; k++) this.weak[tets[k]] = Math.min(this.weak[tets[k]], keep);
+    this.refreshStiffness();
+  }
+
+  /** Edge stiffness, node materials and node masses from the per-tet materials (after the mesh was split). */
+  private refreshStiffness(): void {
+    const mats = this.mats, TM = this.tetMat, nE = this.edges.length / 2;
+    const first = new Int16Array(nE).fill(-1), mixed = new Uint8Array(nE), sum = new Float64Array(nE), cnt = new Uint8Array(nE);
+    this.m.fill(0);
+    for (let t = 0; t < this.nT; t++) {
+      const mi = TM[t], mm = Math.abs(this.v00[t]) * mats[mi].density / 4;
+      for (let k = 0; k < 6; k++) {
+        const e = this.tetEdges[t * 6 + k];
+        if (first[e] < 0) first[e] = mi; else if (first[e] !== mi) mixed[e] = 1;
+        const wk = this.weak ? this.weak[t] : 1;
+        if (wk < 1) mixed[e] = 1;
+        sum[e] += mats[mi].mu * wk; cnt[e]++;
+      }
+      for (let k = 0; k < 4; k++) { const i = this.tets[t * 4 + k]; this.nodeMat[i] = mi; this.m[i] += mm; }
+    }
+    for (let e = 0; e < nE; e++) { const mi = Math.max(0, first[e]); this.edgeMat[e] = mi; this.eK[e] = 2.4 * (mixed[e] ? sum[e] / cnt[e] : mats[mi].mu); }
+    let total = 0;
+    for (let i = 0; i < this.n; i++) { total += this.m[i]; this.w[i] = this.m[i] > 0 ? 1 / this.m[i] : 0; }
+    this.totalMass = total;
+  }
+
+  /** Facing node pairs of all cuts (left, right). */
+  setPairs(p: Int32Array<ArrayBuffer>): void {
+    const gap = new Float32Array(p.length / 2);
+    gap.set(this.pairGap.subarray(0, gap.length));
+    this.pairs = p; this.pairGap = gap; this.pairN = new Float64Array(gap.length * 3);
+  }
+
+  /** The holding hand keeps only these nodes; `asIs` = the way they lie now (else upright, as made). */
+  setHeld(held: Uint8Array | null, asIs = false): void {
+    this.held = held; this.heldMass = 0;
+    if (held) for (let i = 0; i < this.n; i++) if (held[i]) this.heldMass += this.m[i];
+    if (asIs && held) {
+      this.deformationOf(held);
+      this.orientQ.set(this.bodyQ);
+      this.orient.target = new Float64Array(this.bodyQ);
+    }
+  }
+
+  /** Direction across the cut at every facing pair, from the cut faces' current normals. */
+  private pairNormals(): void {
+    const S = this.surf, x = this.x, N = PAIR_N.length >= this.n * 3 ? PAIR_N : (PAIR_N = new Float64Array(this.nCap * 3));
+    N.fill(0);
+    for (let t = this.outerTris * 3; t < S.length; t += 3) {
+      const a = S[t] * 3, b = S[t + 1] * 3, c = S[t + 2] * 3;
+      const ux = x[b] - x[a], uy = x[b + 1] - x[a + 1], uz = x[b + 2] - x[a + 2], vx = x[c] - x[a], vy = x[c + 1] - x[a + 1], vz = x[c + 2] - x[a + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      for (const i of [a, b, c]) { N[i] += nx; N[i + 1] += ny; N[i + 2] += nz; }
+    }
+    const P = this.pairs, O = this.pairN;
+    for (let k = 0; k < P.length / 2; k++) {
+      const a = P[k * 2] * 3, b = P[k * 2 + 1] * 3;
+      const nx = N[a] - N[b], ny = N[a + 1] - N[b + 1], nz = N[a + 2] - N[b + 2], l = Math.hypot(nx, ny, nz);
+      O[k * 3] = l > 1e-9 ? nx / l : 0; O[k * 3 + 1] = l > 1e-9 ? ny / l : 0; O[k * 3 + 2] = l > 1e-9 ? nz / l : 0;
+    }
+  }
+
+  /** The two faces of a cut do not pass through each other, and a blade between them holds them apart. */
+  private solvePairs(): void {
+    const x = this.x, w = this.w, P = this.pairs, N = this.pairN, G = this.pairGap, lim = this.spacing * 0.6, lim2 = lim * lim;
+    for (let k = 0; k < G.length; k++) {
+      const a = P[k * 2], b = P[k * 2 + 1], ia = a * 3, ib = b * 3, nx = N[k * 3], ny = N[k * 3 + 1], nz = N[k * 3 + 2];
+      const dx = x[ib] - x[ia], dy = x[ib + 1] - x[ia + 1], dz = x[ib + 2] - x[ia + 2], s = dx * nx + dy * ny + dz * nz;
+      if (s >= G[k] || s < -lim || dx * dx + dy * dy + dz * dz - s * s > lim2) continue;
+      const q = (G[k] - s) / (w[a] + w[b] || 1);
+      x[ia] -= nx * q * w[a]; x[ia + 1] -= ny * q * w[a]; x[ia + 2] -= nz * q * w[a];
+      x[ib] += nx * q * w[b]; x[ib + 1] += ny * q * w[b]; x[ib + 2] += nz * q * w[b];
+    }
   }
 
   private dist(a: number, b: number): number {
@@ -359,6 +653,8 @@ export class SoftBody {
     }
   }
 
+  private made0: { e: Float64Array; v: Float64Array } | null = null;
+
   /** Records the settled pose: its self-weight strain stays elastic and never creeps. */
   captureMade(): void {
     const x = this.x, E = this.edges, T = this.tets;
@@ -370,6 +666,7 @@ export class SoftBody {
       const e3x = x[i3] - x[i0], e3y = x[i3 + 1] - x[i0 + 1], e3z = x[i3 + 2] - x[i0 + 2];
       this.vMade[t] = (e1x * (e2y * e3z - e2z * e3y) - e1y * (e2x * e3z - e2z * e3x) + e1z * (e2x * e3y - e2y * e3x)) / 6;
     }
+    this.made0 = { e: this.eMade.slice(), v: this.vMade.slice() };
   }
 
   /** Snapshot of positions (the made, settled toy). */
@@ -379,6 +676,8 @@ export class SoftBody {
   restore(snap: Float64Array): void {
     this.x.set(snap); this.xp.set(snap); this.v.fill(0);
     this.eRest.set(this.e00); this.e0.set(this.e00); this.vRest.set(this.v00); this.v0.set(this.v00);
+    // Plastic flow moved the made pose along with it: back to the pose recorded when the toy was made.
+    if (this.made0 && this.made0.e.length === this.eMade.length) { this.eMade.set(this.made0.e); this.vMade.set(this.made0.v); }
     this.eStrain.fill(0); this.strain.fill(0); this.J.fill(1);
     for (let t = 0; t < this.nT; t++) { this.q[t * 4] = this.q[t * 4 + 1] = this.q[t * 4 + 2] = 0; this.q[t * 4 + 3] = 1; }
     this.updateTriRadius();
@@ -403,6 +702,7 @@ export class SoftBody {
     const h = dt / sub;
     for (const c of this.contactors) c.beginFrame();
     this.anchor.fx = this.anchor.fz = 0;
+    if (this.pairs.length) this.pairNormals();
     for (let s = 0; s < sub; s++) {
       const a0 = s / sub, a1 = (s + 1) / sub;
       this.predict(h);
@@ -410,8 +710,9 @@ export class SoftBody {
       for (const g of this.groups) if (g.on) this.solveGroup(g, h, s === 0, 1 / sub);
       if (this.skinK > 0) for (let it = 0; it < this.skinIterations; it++) this.solveSkin(h);
       if (this.shellRigidity > 0) for (let it = 0; it < this.rigidityPasses; it++) this.solveShellRigidity();
-      for (const c of this.contactors) if (c.active) this.solveContactor(c, h, a0, a1, sub);
+      for (const c of this.contactors) if (c.active) { if (c.shape === Shape.Plate) this.solvePlate(c, a0, a1); else this.solveContactor(c, h, a0, a1, sub); }
       for (const g of this.grabs) if (g.active) this.solveGrab(g, h);
+      if (this.pairs.length) this.solvePairs();
       this.solveTable(h);
       if (this.anchor.on) this.solveAnchor(h);
       if (this.orient.on) this.solveOrient(h);
@@ -562,9 +863,10 @@ export class SoftBody {
       const e = this.tetEdges[t * 6 + k];
       let sum = 0, cnt = 0, mixed = false, m0 = -1;
       for (let q = S[e]; q < S[e + 1]; q++) {
-        const u = Lst[q], mu = this.tetMat[u];
+        const u = Lst[q], mu = this.tetMat[u], wk = this.weak ? this.weak[u] : 1;
         if (m0 < 0) m0 = mu; else if (m0 !== mu) mixed = true;
-        sum += mats[mu].mu; cnt++;
+        if (wk < 1) mixed = true;
+        sum += mats[mu].mu * wk; cnt++;
       }
       this.edgeMat[e] = Math.max(0, m0);
       this.eK[e] = 2.4 * (mixed ? sum / cnt : mats[Math.max(0, m0)].mu);
@@ -672,13 +974,43 @@ export class SoftBody {
     }
   }
 
+  /** A flat plate: every node in front of it (within its width) stays on the side it pushes toward. */
+  private solvePlate(c: Contactor, a0: number, a1: number): void {
+    const x = this.x, xp = this.xp, m = this.m, r = c.radius, R2 = c.half * c.half;
+    const cx = c.sx + (c.ex - c.sx) * a1, cy = c.sy + (c.ey - c.sy) * a1, cz = c.sz + (c.ez - c.sz) * a1;
+    const mvx = (c.ex - c.sx) * (a1 - a0), mvy = (c.ey - c.sy) * (a1 - a0), mvz = (c.ez - c.sz) * (a1 - a0);
+    c.cx = cx; c.cy = cy; c.cz = cz;
+    const nx = c.dirX, ny = c.dirY, nz = c.dirZ;
+    let hits = 0;
+    for (let i = 0; i < this.n; i++) {
+      const o = i * 3, dx = x[o] - cx, dy = x[o + 1] - cy, dz = x[o + 2] - cz;
+      const s = dx * nx + dy * ny + dz * nz;
+      if (s >= r || s < -4 * r || dx * dx + dy * dy + dz * dz - s * s > R2) continue;
+      const pen = r - s;
+      let tx = x[o] - xp[o] - mvx, ty = x[o + 1] - xp[o + 1] - mvy, tz = x[o + 2] - xp[o + 2] - mvz;
+      const tn = tx * nx + ty * ny + tz * nz;
+      tx -= tn * nx; ty -= tn * ny; tz -= tn * nz;
+      const fx = nx * pen - tx * c.friction, fy = ny * pen - ty * c.friction, fz = nz * pen - tz * c.friction;
+      x[o] += fx; x[o + 1] += fy; x[o + 2] += fz;
+      c.fx -= m[i] * fx; c.fy -= m[i] * fy; c.fz -= m[i] * fz;
+      if (this.isSurf[i]) hits++;
+    }
+    if (hits) { c.touching = true; c.area = Math.max(c.area, hits * 0.5); }
+  }
+
   private solveContactor(c: Contactor, h: number, a0: number, a1: number, sub: number): void {
     const x = this.x, xp = this.xp, w = this.w, m = this.m, S = this.surf;
-    const cx = c.sx + (c.ex - c.sx) * a1, cy = c.sy + (c.ey - c.sy) * a1, cz = c.sz + (c.ez - c.sz) * a1;
+    let cx = c.sx + (c.ex - c.sx) * a1, cy = c.sy + (c.ey - c.sy) * a1, cz = c.sz + (c.ez - c.sz) * a1;
     const px = c.sx + (c.ex - c.sx) * a0, py = c.sy + (c.ey - c.sy) * a0, pz = c.sz + (c.ez - c.sz) * a0;
     c.cx = cx; c.cy = cy; c.cz = cz;
     const r = c.radius;
     const mvx = cx - px, mvy = cy - py, mvz = cz - pz;
+    // A roller is a row of spheres: each triangle and node meets the sphere at the nearest point of the axis.
+    const cap = c.shape === Shape.Capsule, mx = cx, my = cy, mz = cz;
+    const along = (qx: number, qy: number, qz: number) => {
+      const t = Math.max(-c.half, Math.min(c.half, (qx - mx) * c.axX + (qy - my) * c.axY + (qz - mz) * c.axZ));
+      cx = mx + c.axX * t; cy = my + c.axY * t; cz = mz + c.axZ * t;
+    };
     const fr = c.friction;
     // Surface triangles: sphere vs triangle with barycentric distribution.
     const nt = S.length / 3;
@@ -686,10 +1018,12 @@ export class SoftBody {
     for (let t = 0; t < nt; t++) {
       const a = S[t * 3], b = S[t * 3 + 1], d = S[t * 3 + 2];
       const ia = a * 3, ib = b * 3, id = d * 3;
+      if (cap) along((x[ia] + x[ib] + x[id]) / 3, (x[ia + 1] + x[ib + 1] + x[id + 1]) / 3, (x[ia + 2] + x[ib + 2] + x[id + 2]) / 3);
       const gx = (x[ia] + x[ib] + x[id]) / 3 - cx, gy = (x[ia + 1] + x[ib + 1] + x[id + 1]) / 3 - cy, gz = (x[ia + 2] + x[ib + 2] + x[id + 2]) / 3 - cz;
       const lim = r + this.triR[t] * 1.6;
       if (gx * gx + gy * gy + gz * gz > lim * lim) continue;
       closestOnTriangle(x, ia, ib, id, cx, cy, cz, q);
+      if (cap) { along(q[0], q[1], q[2]); closestOnTriangle(x, ia, ib, id, cx, cy, cz, q); }
       // One-sided contact against the outward face: a face the finger has slipped past is pushed back
       // to the inner side, so the skin wraps the finger like a glove instead of letting it tunnel in.
       const ux = x[ib] - x[ia], uy = x[ib + 1] - x[ia + 1], uz = x[ib + 2] - x[ia + 2];
@@ -739,6 +1073,7 @@ export class SoftBody {
     // Nodes (also catches deep penetration through the surface layer).
     for (let i = 0; i < this.n; i++) {
       const o = i * 3;
+      if (cap) along(x[o], x[o + 1], x[o + 2]);
       const dx = x[o] - cx, dy = x[o + 1] - cy, dz = x[o + 2] - cz;
       const d2 = dx * dx + dy * dy + dz * dz;
       if (d2 >= r * r) continue;
@@ -756,10 +1091,10 @@ export class SoftBody {
 
   /** Sets the anchor to the current mass-weighted horizontal centre. */
   setAnchorHere(): void {
-    const x = this.x, m = this.m;
+    const x = this.x, m = this.m, H = this.held, M = H ? this.heldMass : this.totalMass;
     let cx = 0, cz = 0;
-    for (let i = 0; i < this.n; i++) { cx += m[i] * x[i * 3]; cz += m[i] * x[i * 3 + 2]; }
-    this.anchor.x = cx / this.totalMass; this.anchor.z = cz / this.totalMass;
+    for (let i = 0; i < this.n; i++) { if (H && !H[i]) continue; cx += m[i] * x[i * 3]; cz += m[i] * x[i * 3 + 2]; }
+    this.anchor.x = cx / M; this.anchor.z = cz / M;
   }
 
   /**
@@ -768,9 +1103,10 @@ export class SoftBody {
    * are resisted like a held toy instead of pushing it across the table.
    */
   private solveAnchor(h: number): void {
-    const x = this.x, xp = this.xp, m = this.m, M = this.totalMass, A = this.anchor;
+    const x = this.x, xp = this.xp, m = this.m, H = this.held, M = H ? this.heldMass : this.totalMass, A = this.anchor;
     let cx = 0, cz = 0, vx = 0, vz = 0;
     for (let i = 0; i < this.n; i++) {
+      if (H && !H[i]) continue;
       const o = i * 3, mi = m[i];
       cx += mi * x[o]; cz += mi * x[o + 2];
       vx += mi * (x[o] - xp[o]); vz += mi * (x[o + 2] - xp[o + 2]);
@@ -784,7 +1120,7 @@ export class SoftBody {
     const nvx = (M * vx / h - k * ex) / den, nvz = (M * vz / h - k * ez) / den;
     const dx = (nvx - vx) * h, dz = (nvz - vz) * h;
     A.fx += M * dx / (h * h); A.fz += M * dz / (h * h);
-    for (let i = 0; i < this.n; i++) { x[i * 3] += dx; x[i * 3 + 2] += dz; }
+    for (let i = 0; i < this.n; i++) { if (H && !H[i]) continue; x[i * 3] += dx; x[i * 3 + 2] += dz; }
   }
 
   /**
@@ -793,9 +1129,10 @@ export class SoftBody {
    * the centre of mass. It never deforms the toy and is stable at any stiffness.
    */
   private solveOrient(h: number): void {
-    const x = this.x, xp = this.xp, m = this.m, r = this.rest, n = this.n, M = this.totalMass;
+    const x = this.x, xp = this.xp, m = this.m, r = this.rest, n = this.n, H = this.held, M = H ? this.heldMass : this.totalMass;
     let cx = 0, cy = 0, cz = 0, rx = 0, ry = 0, rz = 0;
     for (let i = 0; i < n; i++) {
+      if (H && !H[i]) continue;
       const o = i * 3, mi = m[i];
       cx += mi * x[o]; cy += mi * x[o + 1]; cz += mi * x[o + 2];
       rx += mi * r[o]; ry += mi * r[o + 1]; rz += mi * r[o + 2];
@@ -806,6 +1143,7 @@ export class SoftBody {
     let Lx = 0, Ly = 0, Lz = 0;
     const ih = 1 / h;
     for (let i = 0; i < n; i++) {
+      if (H && !H[i]) continue;
       const o = i * 3, mi = m[i];
       const px = x[o] - cx, py = x[o + 1] - cy, pz = x[o + 2] - cz;
       const qx = (r[o] - rx) * mi, qy = (r[o + 1] - ry) * mi, qz = (r[o + 2] - rz) * mi;
@@ -820,7 +1158,11 @@ export class SoftBody {
     if (inv3(I, 0, Ii, 0) <= 1e-12) return;
     const wx = Ii[0] * Lx + Ii[1] * Ly + Ii[2] * Lz, wy = Ii[3] * Lx + Ii[4] * Ly + Ii[5] * Lz, wz = Ii[6] * Lx + Ii[7] * Ly + Ii[8] * Lz;
     extractRotation(A, this.orientQ, 0, 2);
-    const q = this.orientQ, sg = q[3] < 0 ? -1 : 1;
+    let q = this.orientQ;
+    // A piece picked up after a cut is held the way it lies: the spring acts on the rotation away from that.
+    const tq = this.orient.target;
+    if (tq) { mulQuatConj(this.orientQ, tq, OR_Q); q = OR_Q; }
+    const sg = q[3] < 0 ? -1 : 1;
     const ang = 2 * Math.acos(Math.min(1, Math.abs(q[3])));
     const al = Math.hypot(q[0], q[1], q[2]);
     const k = al > 1e-9 ? (ang * sg) / al : 0;
@@ -830,6 +1172,7 @@ export class SoftBody {
     const nwx = (wx * ih - kap * thx) / den, nwy = (wy * ih - kap * thy) / den, nwz = (wz * ih - kap * thz) / den;
     const dx = (nwx - wx) * h, dy = (nwy - wy) * h, dz = (nwz - wz) * h;
     for (let i = 0; i < n; i++) {
+      if (H && !H[i]) continue;
       const o = i * 3;
       const px = x[o] - cx, py = x[o + 1] - cy, pz = x[o + 2] - cz;
       x[o] += dy * pz - dz * py; x[o + 1] += dz * px - dx * pz; x[o + 2] += dx * py - dy * px;
@@ -860,7 +1203,7 @@ export class SoftBody {
       if (!g.held[k]) continue;
       const o = g.nodes[k] * 3;
       const d = Math.hypot(g.tx + g.ox[k] - x[o], g.ty + g.oy[k] - x[o + 1], g.tz + g.oz[k] - x[o + 2]);
-      if (d > g.breakDistance) { g.held[k] = false; torn++; }
+      if (d > (g.limit?.[k] ?? g.breakDistance)) { g.held[k] = false; torn++; }
     }
     g.released += torn;
     return torn;
@@ -893,7 +1236,7 @@ export class SoftBody {
   }
 
   private selfCollide(): void {
-    const x = this.x, rest = this.rest, sn = this.surfNodes;
+    const x = this.x, rest = this.rest, sn = this.surfNodes, pc = this.pieceOf;
     const r = this.selfR, cell = r * 2;
     const hash = this.hash;
     for (const l of hash.values()) l.length = 0;
@@ -918,9 +1261,14 @@ export class SoftBody {
           const d2 = dx * dx + dy * dy + dz * dz;
           if (d2 >= min2) continue;
           const rx = rest[ib] - rest[ia], ry = rest[ib + 1] - rest[ia + 1], rz = rest[ib + 2] - rest[ia + 2];
-          if (rx * rx + ry * ry + rz * rz < restSkip) continue;
           const d = Math.sqrt(d2) || 1e-6;
-          const push = (min - d) * 0.5 / d;
+          let reach = min;
+          if (pc && pc[a] !== pc[b]) {
+            // Two pieces: solid to each other, but never pushed further apart than they were in one piece.
+            reach = Math.min(min, 0.9 * Math.sqrt(rx * rx + ry * ry + rz * rz));
+            if (d >= reach) continue;
+          } else if (rx * rx + ry * ry + rz * rz < restSkip) continue;
+          const push = (reach - d) * 0.5 / d;
           x[ia] -= dx * push; x[ia + 1] -= dy * push; x[ia + 2] -= dz * push;
           x[ib] += dx * push; x[ib + 1] += dy * push; x[ib + 2] += dz * push;
         }
@@ -1022,8 +1370,10 @@ export class SoftBody {
 
   /** Mean node displacement from the original rest pose with rigid translation and rotation removed. */
   deformation(): number {
-    const x = this.x, r = this.rest, n = this.n;
+    const x = this.x, r = this.rest, H = this.held;
+    let n = this.n;
     let cx = 0, cy = 0, cz = 0, rx = 0, ry = 0, rz = 0;
+    if (H) return this.deformationOf(H);
     for (let i = 0; i < n; i++) { cx += x[i * 3]; cy += x[i * 3 + 1]; cz += x[i * 3 + 2]; rx += r[i * 3]; ry += r[i * 3 + 1]; rz += r[i * 3 + 2]; }
     cx /= n; cy /= n; cz /= n; rx /= n; ry /= n; rz /= n;
     const A = TMP9a;
@@ -1043,6 +1393,24 @@ export class SoftBody {
     }
     return s / n;
   }
+
+  /** The same for the piece in the hand (after a cut): pieces falling apart are not deformation. */
+  private deformationOf(H: Uint8Array): number {
+    const x = this.x, r = this.rest, A = TMP9a, R = TMP9b, c = [0, 0, 0, 0, 0, 0];
+    let cnt = 0, s = 0;
+    for (let i = 0; i < this.n; i++) if (H[i]) { for (let k = 0; k < 3; k++) { c[k] += x[i * 3 + k]; c[3 + k] += r[i * 3 + k]; } cnt++; }
+    if (!cnt) return 0;
+    for (let k = 0; k < 6; k++) c[k] /= cnt;
+    A.fill(0);
+    for (let i = 0; i < this.n; i++) if (H[i]) for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) A[a * 3 + b] += (x[i * 3 + a] - c[a]) * (r[i * 3 + b] - c[3 + b]);
+    extractRotation(A, this.bodyQ, 0, 6);
+    quatToMat(this.bodyQ, 0, R);
+    for (let i = 0; i < this.n; i++) if (H[i]) {
+      const qx = r[i * 3] - c[3], qy = r[i * 3 + 1] - c[4], qz = r[i * 3 + 2] - c[5];
+      s += Math.hypot(x[i * 3] - c[0] - (R[0] * qx + R[1] * qy + R[2] * qz), x[i * 3 + 1] - c[1] - (R[3] * qx + R[4] * qy + R[5] * qz), x[i * 3 + 2] - c[2] - (R[6] * qx + R[7] * qy + R[8] * qz));
+    }
+    return s / cnt;
+  }
   /** Rigid rotation of the body relative to rest (updated by deformation()). */
   readonly bodyQ = new Float64Array([0, 0, 0, 1]);
 
@@ -1059,6 +1427,15 @@ export class SoftBody {
 }
 
 const TMP = new Float64Array(6);
+const PAIRS = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
+let PAIR_N = new Float64Array(0);
+const OR_Q = new Float64Array(4);
+/** out = a * conj(b) */
+function mulQuatConj(a: Float64Array, b: Float64Array, out: Float64Array): void {
+  const [ax, ay, az, aw] = a, bx = -b[0], by = -b[1], bz = -b[2], bw = b[3];
+  out[0] = aw * bx + ax * bw + ay * bz - az * by; out[1] = aw * by - ax * bz + ay * bw + az * bx;
+  out[2] = aw * bz + ax * by - ay * bx + az * bw; out[3] = aw * bw - ax * bx - ay * by - az * bz;
+}
 let VE_KC = new Float64Array(8), VE_KR = new Float64Array(8), VE_KP = new Float64Array(8);
 const TMP9a = new Float64Array(9), TMP9b = new Float64Array(9);
 

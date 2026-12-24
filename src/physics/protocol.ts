@@ -2,10 +2,18 @@
 // and the packed per-frame snapshot the core sends back. Plain data only: everything here is structured-cloneable,
 // and the two big arrays of a snapshot are transferred, not copied.
 import type { BodyAsset } from '../geometry/build';
-import type { Recipe } from '../game/recipe';
+import type { Frozen } from './freeze';
+import type { Placed, Recipe } from '../game/recipe';
 import type { Quality } from './world';
 import type { ContinuousState, PhysEvent, PhysEventType } from './events';
 import type { FillingKind, FillingType, FillingVoice } from './materials';
+import type { Topology } from './cut';
+
+/** How many nodes and visible points cuts may add to a toy. */
+export const CUT_NODES = 640, CUT_VERTS = 9000;
+
+/** Decorations a toy can carry (LIMITS.placed). */
+export const DECOR_CAP = 300;
 
 /** Physics always advances in steps of this length (seconds). */
 export const FIXED_DT = 1 / 60;
@@ -13,7 +21,14 @@ export const FIXED_DT = 1 / 60;
 export interface Ray { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number }
 
 /** What the player's input does during one physics step (see InputController.preStep). */
-export const Drive = { Idle: 0, Press: 1, Pinch: 2, Squeeze: 3, Stretch: 4 } as const;
+export const Drive = { Idle: 0, Press: 1, Pinch: 2, Squeeze: 3, Stretch: 4, Hand: 5 } as const;
+
+/** Everything a player can do to a toy. finger, squeeze and stretch have their own commands; the rest are hand tools (hand.ts). */
+export const TOOLS = ['finger', 'squeeze', 'knead', 'stretch', 'twist', 'ball', 'cut', 'poke', 'peel', 'scrape', 'plate', 'roller', 'tweezers', 'extrude'] as const;
+export type ToolName = (typeof TOOLS)[number];
+/** Where a hand tool is, for drawing it: tip or centre, the way it points, its long axis, and one value of its own
+ *  (turn angle of a roller or a twist, depth of a blade or needle, gap of the tweezers). */
+export interface ToolPose { kind: ToolName; p: [number, number, number]; d: [number, number, number]; a: [number, number, number]; s: number }
 
 export type ToolOp =
   | { op: 'fingerBegin'; ray: Ray }
@@ -22,13 +37,24 @@ export type ToolOp =
   | { op: 'pinchEnd'; i: 0 | 1 }
   | { op: 'squeezeBegin'; rx: number; rz: number; h: number }
   | { op: 'squeezeEnd' }
+  /** `f` / `r`: the camera's forward and right. */
+  /** outside: the stroke came from beside the toy (a cut then takes in the near edge). */
+  | { op: 'handBegin'; tool: ToolName; ray: Ray; f: [number, number, number]; r: [number, number, number]; outside?: boolean }
+  | { op: 'handEnd' }
+  /** Closes the mold around the toy; pulls one half of it out by `d`. */
+  | { op: 'moldOn' }
+  | { op: 'moldPull'; i: 0 | 1; d: number }
   | { op: 'cancel' };
 
 export type ToCore =
   /** Builds the world for a recipe. `asset` is omitted when the mold is unchanged (the core keeps its copy). */
-  | { k: 'load'; id: number; recipe: Recipe; asset: BodyAsset | null; quality: Quality }
+  | { k: 'load'; id: number; recipe: Recipe; asset: BodyAsset | null; quality: Quality; /** Put this saved toy back instead of a new one. */ state?: Frozen }
+  /** The whole state of the toy, to save it as it is. */
+  | { k: 'freeze'; id: number }
   | { k: 'quality'; q: Quality }
   | { k: 'reset' }
+  /** New set of placed decorations on the same toy. `v` comes back in the snapshots that show it. */
+  | { k: 'decor'; placed: Placed[]; v: number }
   | { k: 'tool'; t: ToolOp }
   /** Material lab standard press (replaces player input until it finishes). */
   | { k: 'lab'; id: number; ray: Ray }
@@ -48,6 +74,8 @@ export interface LayerStatics {
   color: Float32Array;
   /** False for the ghost layer of a toy without a shell. */
   real: boolean;
+  /** Which of the layer's materials (layerMaterials) each tile has, and its thickness relative to the layer's. */
+  tileMat: Uint8Array; thick: Float32Array;
 }
 
 /** Things that are fixed for a loaded world and that the main thread cannot compute itself. */
@@ -93,15 +121,20 @@ export interface SacMeta {
   merged: boolean;
 }
 
+export const CONTACTOR_SIZE = 9;
+
 /** Small per-frame values (cloned). */
 export interface Meta {
   time: number;
   center: [number, number, number];
   bodyQ: [number, number, number, number];
-  /** 4 contactors x [active, radius, cx, cy, cz, dirX, dirY, dirZ]. */
+  /** 4 contactors x CONTACTOR_SIZE: active, radius, centre (3), direction (3), hidden. */
   contactors: number[];
   /** 2 grabs x [active, tx, ty, tz]. */
   grabs: number[];
+  tool: ToolPose | null;
+  /** Separate pieces the toy is in, and how much area has been cut. */
+  pieces: number; cutArea: number;
   totals: Record<PhysEventType, number>;
   stats: { stepMs: number; shellMs: number; fragMs: number; deformation: number; volumeRatio: number; maxStrain: number };
   cracks: number; detached: number; frags: number; fragsActive: number;
@@ -110,6 +143,8 @@ export interface Meta {
   /** Spilled particles in use, and every sac's state. */
   particles: number;
   sacs: SacMeta[];
+  /** Decorations: how many, which set (see 'decor'), and how many have come off. */
+  decor: number; decorV: number; decorOff: number;
   /** Average wall time of one step in the core for this batch, tools included (ms). */
   physMs: number;
 }
@@ -124,10 +159,17 @@ export interface Snapshot {
   steps: Float32Array;
   nSteps: number;
   meta: Meta;
+  /** Only when it changed: the mesh of a cut toy (null = whole again), and needle holes (x, y, z, nx, ny, nz, r, triangle each, made shape). */
+  topo?: Topology | null;
+  holes?: number[];
 }
 
 export type FromCore =
-  | { k: 'loaded'; id: number; gen: number; statics: Statics; snap: Snapshot }
+  /** `lost`: a saved state was given but did not fit; this is a new toy. */
+  | { k: 'loaded'; id: number; gen: number; statics: Statics; snap: Snapshot; lost?: boolean }
+  /** The recipe could not be made into a toy; the old one stays. */
+  | { k: 'failed'; id: number; message: string }
+  | { k: 'frozen'; id: number; state: Frozen | null }
   | { k: 'snap'; snap: Snapshot }
   | { k: 'lab'; id: number; result: LabResult | null; why?: 'miss' | 'cancelled' }
   | { k: 'error'; message: string };
@@ -145,23 +187,25 @@ export function layout(s: Sizes) {
   const lf = s.layers.map((l) => ({ top: f(l.cc * 3), bot: f(l.cc * 3), N: f(l.cc * 3), damage: f(l.nb) }));
   /** Physics node positions, spilled particle positions and contact normals, compartment per tet (tears change it). */
   const nodes = f(s.nn * 3), part = f(s.np * 3), partN = f(s.np * 3), compT = f(s.nT);
+  /** Decorations: position, orientation; room for as many as a recipe may hold. */
+  const decX = f(DECOR_CAP * 3), decQ = f(DECOR_CAP * 4);
   const f32Len = o;
   o = 0;
-  const popped = f(s.ni), partComp = f(s.np);
+  const popped = f(s.ni), partComp = f(s.np), decS = f(DECOR_CAP);
   const layers: LayerLayout[] = s.layers.map((l, i) => ({ ...lf[i], coated: f(l.nt), broken: f(l.nb), attached: f(l.nt) }));
-  return { vis, visN, J, incPos, incPopAt, nodes, part, partN, compT, f32Len, popped, partComp, layers, u8Len: o };
+  return { vis, visN, J, incPos, incPopAt, nodes, part, partN, compT, decX, decQ, f32Len, popped, partComp, decS, layers, u8Len: o };
 }
 export type Layout = ReturnType<typeof layout>;
 
 export const EVENT_TYPES: readonly PhysEventType[] = [
   'Contact', 'Friction', 'Compression', 'Stretch', 'CrackStart', 'CrackPropagation', 'ShellBreak', 'ShellPeel',
   'FragmentImpact', 'StickyRelease', 'BubblePop', 'Rebound',
-  'SacBurst', 'Spill', 'FluidImpact', 'DecorImpact', 'DecorDetach', 'Cut', 'Pierce', 'Scrape', 'CoreTear', 'Powder',
+  'SacBurst', 'Spill', 'FluidImpact', 'DecorImpact', 'DecorDetach', 'Cut', 'Pierce', 'Scrape', 'CoreTear', 'Powder', 'Demold',
 ];
 const TYPE_INDEX = Object.fromEntries(EVENT_TYPES.map((t, i) => [t, i])) as Record<PhysEventType, number>;
 export const CONT_KEYS: readonly (keyof ContinuousState)[] = [
   'pressure', 'force', 'area', 'slide', 'compression', 'stretch', 'rebound', 'exposure', 'shellContact', 'pan', 'volumeRatio', 'strain',
-  'outflow', 'slosh', 'sacLoad',
+  'outflow', 'slosh', 'sacLoad', 'tool', 'toolSpeed', 'toolForce',
 ];
 export const STEP_HEADER = 2 + CONT_KEYS.length;
 export const EVENT_SIZE = 10;

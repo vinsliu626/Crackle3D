@@ -4,7 +4,9 @@ export type PhysEventType =
   | 'CrackStart' | 'CrackPropagation' | 'ShellBreak' | 'ShellPeel'
   | 'FragmentImpact' | 'StickyRelease' | 'BubblePop' | 'Rebound'
   // DIY 2.0: fillings, decorations and the new tools.
-  | 'SacBurst' | 'Spill' | 'FluidImpact' | 'DecorImpact' | 'DecorDetach' | 'Cut' | 'Pierce' | 'Scrape' | 'CoreTear' | 'Powder';
+  | 'SacBurst' | 'Spill' | 'FluidImpact' | 'DecorImpact' | 'DecorDetach' | 'Cut' | 'Pierce' | 'Scrape' | 'CoreTear' | 'Powder'
+  // The workbench: half a mold coming off.
+  | 'Demold';
 
 export interface PhysEvent {
   type: PhysEventType;
@@ -43,18 +45,20 @@ export interface ContinuousState {
   slosh: number;
   /** Highest sac pressure relative to its burst pressure, 0..1+. */
   sacLoad: number;
+  /** Hand tool working on the toy (index in TOOLS, 0 = none), how fast it moves over or through it, how hard it pushes (0..1). */
+  tool: number; toolSpeed: number; toolForce: number;
 }
 
 export class EventBus {
   readonly events: PhysEvent[] = [];
   count = 0;
   time = 0;
-  readonly cont: ContinuousState = { pressure: 0, force: 0, area: 0, slide: 0, compression: 0, stretch: 0, rebound: 0, exposure: 0, shellContact: 0, pan: 0, volumeRatio: 1, strain: 0, outflow: 0, slosh: 0, sacLoad: 0 };
+  readonly cont: ContinuousState = { pressure: 0, force: 0, area: 0, slide: 0, compression: 0, stretch: 0, rebound: 0, exposure: 0, shellContact: 0, pan: 0, volumeRatio: 1, strain: 0, outflow: 0, slosh: 0, sacLoad: 0, tool: 0, toolSpeed: 0, toolForce: 0 };
   /** Lifetime totals per type, used by tests and the lab readout. */
   readonly totals: Record<PhysEventType, number> = {
     Contact: 0, Friction: 0, Compression: 0, Stretch: 0, CrackStart: 0, CrackPropagation: 0, ShellBreak: 0,
     ShellPeel: 0, FragmentImpact: 0, StickyRelease: 0, BubblePop: 0, Rebound: 0,
-    SacBurst: 0, Spill: 0, FluidImpact: 0, DecorImpact: 0, DecorDetach: 0, Cut: 0, Pierce: 0, Scrape: 0, CoreTear: 0, Powder: 0,
+    SacBurst: 0, Spill: 0, FluidImpact: 0, DecorImpact: 0, DecorDetach: 0, Cut: 0, Pierce: 0, Scrape: 0, CoreTear: 0, Powder: 0, Demold: 0,
   };
   /** Optional sink for synchronous inspection (tests, debug log). */
   listener: ((e: PhysEvent) => void) | null = null;

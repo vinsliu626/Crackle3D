@@ -2,17 +2,19 @@
 // Worker by default) and a mirror of the toy built from the snapshots the core sends back. Rendering, audio, HUD
 // and picking read the mirror; nothing on the main thread simulates.
 import type { BodyAsset } from '../geometry/build';
-import type { Recipe } from './recipe';
+import type { Placed, Recipe } from './recipe';
 import type { Quality } from '../physics/world';
-import { resolveCore, resolveShell, type ResolvedFiller, type ResolvedShell } from '../physics/materials';
-import { layerAsset } from '../physics/layers';
+import { cured, resolveCore, resolveShell, type ResolvedFiller, type ResolvedShell } from '../physics/materials';
+import { layerAsset, layerMaterials } from '../physics/layers';
+import type { Topology } from '../physics/cut';
 import { defaultShell } from './recipe';
+import type { Frozen } from '../physics/freeze';
 import type { ContinuousState, PhysEvent, PhysEventType } from '../physics/events';
-import type { ContactorView, GrabView, LayerView, ShellView, ToyState } from '../physics/toystate';
+import type { ContactorView, GrabView, HoleView, LayerView, ShellView, ToyState } from '../physics/toystate';
 import { raycastSurface } from '../physics/raycast';
 import {
-  CONT_KEYS, EVENT_SIZE, EVENT_TYPES, FIXED_DT, STEP_HEADER, layout, readEvent,
-  type FromCore, type FluidStatics, type SacMeta, type LabResult, type Layout, type Ray, type Snapshot, type Statics, type ToCore, type ToolOp,
+  CONTACTOR_SIZE, CONT_KEYS, CUT_NODES, CUT_VERTS, EVENT_SIZE, EVENT_TYPES, FIXED_DT, STEP_HEADER, layout, readEvent,
+  type FromCore, type FluidStatics, type SacMeta, type LabResult, type Layout, type Ray, type Snapshot, type Statics, type ToCore, type ToolOp, type ToolPose,
 } from '../physics/protocol';
 
 export type PhysicsMode = 'worker' | 'main';
@@ -25,6 +27,14 @@ export class ToyMirror implements ToyState {
   readonly hasShell: boolean;
   time = 0;
   readonly vis: Float32Array; readonly visN: Float32Array;
+  visCount: number;
+  topo: Topology | null = null; topoVersion = 0;
+  holes: HoleView[] = []; holesVersion = 0;
+  tool: ToolPose | null = null;
+  /** Separate pieces the toy is in, and how much area has been cut. */
+  pieces = 1; cutArea = 0;
+  /** The mold's mesh; `asset` is this toy's own view of it (a cut replaces parts of it). */
+  readonly asset: BodyAsset;
   readonly shellTop: Float32Array; readonly shellBot: Float32Array; readonly shellN: Float32Array;
   readonly body: { J: Float32Array; tets: Uint32Array; nT: number; n: number; bodyQ: Float64Array };
   readonly layers: (LayerView & { shell: ShellView & { brokenCount: number; detachedCount: number } })[];
@@ -43,6 +53,9 @@ export class ToyMirror implements ToyState {
   cracks = 0; detached = 0;
   readonly inc: ToyState['inc'];
   readonly contactors: (ContactorView & { -readonly [K in keyof ContactorView]: ContactorView[K] })[] = [];
+  readonly decor: { n: number; x: Float32Array; q: Float32Array; state: Uint8Array; placed: Placed[]; looseCount: number };
+  /** Set of decorations the main thread last asked for, and the one the core shows. */
+  decorWant = 0;
   readonly grabs: (GrabView & { -readonly [K in keyof GrabView]: GrabView[K] })[] = [];
   /** Events and continuous drive values of the step being replayed (audio, haptics, endless mode). */
   readonly bus: { events: PhysEvent[]; count: number; cont: ContinuousState; totals: Record<PhysEventType, number> };
@@ -55,25 +68,26 @@ export class ToyMirror implements ToyState {
   private readonly c: [number, number, number] = [0, 0, 0];
   private readonly hit = new Float64Array(10);
 
-  constructor(readonly asset: BodyAsset, readonly recipe: Recipe, public quality: Quality, readonly gen: number, st: Statics) {
-    const nT = st.nT;
-    this.filler = resolveCore(recipe.filler.type, recipe.filler.sliders, recipe.filler.blend, recipe.decor.beads);
+  constructor(readonly made: BodyAsset, readonly recipe: Recipe, public quality: Quality, readonly gen: number, st: Statics) {
+    const nT = st.nT, asset = (this.asset = { ...made });
+    this.filler = cured(resolveCore(recipe.filler.type, recipe.filler.sliders, recipe.filler.blend, recipe.decor.beads), recipe.filler.cure);
     const shells = recipe.shells.length ? recipe.shells : [defaultShell('sugar')];
     this.hasShell = st.hasShell;
-    const nv = asset.surface.positions.length / 3;
-    const L: Layout = layout({ nv, nT, ni: st.inc.count, layers: st.layers.map((l) => ({ cc: l.copyCount, nb: l.bondCount, nt: l.tileCount })), nn: asset.tet.nodes.length / 3, np: st.particleCap });
+    const nv = made.surface.positions.length / 3 + CUT_VERTS;
+    this.visCount = nv - CUT_VERTS;
+    const L: Layout = layout({ nv, nT, ni: st.inc.count, layers: st.layers.map((l) => ({ cc: l.copyCount, nb: l.bondCount, nt: l.tileCount })), nn: made.tet.nodes.length / 3 + CUT_NODES, np: st.particleCap });
     this.f32 = new Float32Array(L.f32Len);
     this.u8 = new Uint8Array(L.u8Len);
     const f = (r: readonly [number, number]) => this.f32.subarray(r[0], r[1]);
     const u = (r: readonly [number, number]) => this.u8.subarray(r[0], r[1]);
     this.vis = f(L.vis); this.visN = f(L.visN);
     this.layers = st.layers.map((ls, i) => {
-      const R = L.layers[i];
+      const R = L.layers[i], mats = ls.real ? layerMaterials(shells[i]).mats : [resolveShell(shells[i].type, shells[i].sliders)];
       return {
-        index: i, real: ls.real, mat: resolveShell(shells[i].type, shells[i].sliders), asset: layerAsset(asset, i),
+        index: i, real: ls.real, mat: mats[0], asset: layerAsset(asset, i),
         top: f(R.top), bot: f(R.bot), N: f(R.N),
         shell: {
-          coated: u(R.coated), broken: u(R.broken), attached: u(R.attached), damage: f(R.damage), color: ls.color,
+          coated: u(R.coated), broken: u(R.broken), attached: u(R.attached), damage: f(R.damage), color: ls.color, tileMat: ls.tileMat, thick: ls.thick, mats,
           copyCount: ls.copyCount, tileCount: ls.tileCount, bondCount: ls.bondCount, brokenCount: 0, detachedCount: 0,
         },
       };
@@ -86,9 +100,10 @@ export class ToyMirror implements ToyState {
     this.nodes = f(L.nodes); this.compT = f(L.compT);
     this.spill = { x: f(L.part), nrm: f(L.partN), comp: u(L.partComp), n: 0, radius: st.particleR, cap: st.particleCap };
     this.fluids = st.fluids;
+    this.decor = { n: 0, x: f(L.decX), q: f(L.decQ), state: u(L.decS), placed: outside(recipe.decor.placed), looseCount: 0 };
     this.body = { J: f(L.J), tets: asset.tet.tets, nT, n: asset.tet.nodes.length / 3, bodyQ: new Float64Array([0, 0, 0, 1]) };
     this.inc = { ...st.inc, pos: f(L.incPos), popped: u(L.popped), popAt: f(L.incPopAt) };
-    for (let i = 0; i < 4; i++) this.contactors.push({ active: false, radius: 0.25, cx: 0, cy: 0, cz: 0, dirX: 0, dirY: 0, dirZ: 0 });
+    for (let i = 0; i < 4; i++) this.contactors.push({ active: false, radius: 0.25, cx: 0, cy: 0, cz: 0, dirX: 0, dirY: 0, dirZ: 0, hidden: false });
     for (let i = 0; i < 2; i++) this.grabs.push({ active: false, tx: 0, ty: 0, tz: 0 });
     const events: PhysEvent[] = [];
     for (let i = 0; i < 512; i++) events.push({ type: 'Contact', x: 0, y: 0, z: 0, energy: 0, size: 0, speed: 0, surface: 0, mat: 0, time: 0 });
@@ -107,8 +122,8 @@ export class ToyMirror implements ToyState {
     this.c[0] = m.center[0]; this.c[1] = m.center[1]; this.c[2] = m.center[2];
     this.body.bodyQ.set(m.bodyQ);
     for (let i = 0; i < this.contactors.length; i++) {
-      const c = this.contactors[i], o = i * 8, a = m.contactors;
-      c.active = a[o] === 1; c.radius = a[o + 1]; c.cx = a[o + 2]; c.cy = a[o + 3]; c.cz = a[o + 4]; c.dirX = a[o + 5]; c.dirY = a[o + 6]; c.dirZ = a[o + 7];
+      const c = this.contactors[i], o = i * CONTACTOR_SIZE, a = m.contactors;
+      c.active = a[o] === 1; c.radius = a[o + 1]; c.cx = a[o + 2]; c.cy = a[o + 3]; c.cz = a[o + 4]; c.dirX = a[o + 5]; c.dirY = a[o + 6]; c.dirZ = a[o + 7]; c.hidden = a[o + 8] === 1;
     }
     for (let i = 0; i < this.grabs.length; i++) {
       const g = this.grabs[i], o = i * 4, a = m.grabs;
@@ -121,9 +136,34 @@ export class ToyMirror implements ToyState {
     this.frags.count = m.frags; this.frags.active = m.fragsActive;
     this.spill.n = m.particles;
     this.sacs = m.sacs;
+    this.tool = m.tool; this.pieces = m.pieces; this.cutArea = m.cutArea;
+    // A snapshot from before the last change shows the old set: nothing until the new one arrives.
+    this.decor.n = m.decorV === this.decorWant ? m.decor : 0; this.decor.looseCount = m.decorOff;
+    if (s.topo !== undefined) this.setTopology(s.topo);
+    if (s.holes) {
+      const h = s.holes;
+      this.holes = [];
+      for (let i = 0; i < h.length; i += 8) this.holes.push({ x: h[i], y: h[i + 1], z: h[i + 2], nx: h[i + 3], ny: h[i + 4], nz: h[i + 5], r: h[i + 6], tri: h[i + 7] });
+      this.holesVersion++;
+    }
     const C = this.comp, T = this.compT;
     for (let t = 0; t < C.length; t++) C[t] = T[t];
     this.version++;
+  }
+
+  /** The toy was cut further, or is whole again: picking, view and fluid surface read the mesh from `asset`. */
+  private setTopology(t: Topology | null): void {
+    const M = this.made;
+    this.topo = t; this.topoVersion++;
+    const patch = t ? {
+      tet: { ...M.tet, tets: t.tets, nodes: t.nodes }, tetNbr: t.nbr,
+      surface: { ...M.surface, positions: t.rest, normals: t.normals, indices: t.indices },
+      visEmbed: { tet: t.tet, w: M.visEmbed.w },
+    } : { tet: M.tet, tetNbr: M.tetNbr, surface: M.surface, visEmbed: M.visEmbed };
+    Object.assign(this.asset, patch);
+    for (const L of this.layers) if (L.asset !== this.asset) Object.assign(L.asset, patch);
+    this.visCount = this.asset.surface.positions.length / 3;
+    this.body.tets = this.asset.tet.tets; this.body.n = this.asset.tet.nodes.length / 3;
   }
 
   /** Loads one step's events and continuous values from a snapshot; returns the offset of the next step. */
@@ -151,7 +191,9 @@ export class ToyMirror implements ToyState {
   }
 }
 
-interface LoadRec { id: number; recipe: Recipe; asset: BodyAsset; done?: () => void; fail?: (e: Error) => void }
+const outside = (l: Placed[]) => l.filter((p) => p.nx !== undefined);
+
+interface LoadRec { id: number; recipe: Recipe; asset: BodyAsset; state?: Frozen; lost?: boolean; done?: () => void; fail?: (e: Error) => void }
 
 export class PhysicsClient {
   mode: PhysicsMode;
@@ -178,6 +220,7 @@ export class PhysicsClient {
   private current: LoadRec | null = null;
   private labs = new Map<number, (r: LabOutcome) => void>();
   private give: ArrayBuffer[] = [];
+  private frozen = new Map<number, (s: Frozen | null) => void>();
 
   private constructor(mode: PhysicsMode) { this.mode = mode; }
 
@@ -215,6 +258,8 @@ export class PhysicsClient {
     this.give = [];
     for (const r of this.labs.values()) r({ why: 'cancelled' });
     this.labs.clear();
+    for (const r of this.frozen.values()) r(null);
+    this.frozen.clear();
     await this.inline();
     // Rebuild the latest toy (pending loads are replayed under their own id so their callers resolve).
     const pending = [...this.loads.values()];
@@ -222,7 +267,7 @@ export class PhysicsClient {
     for (const r of pending) if (r !== replay) { this.loads.delete(r.id); this.loading--; r.done?.(); }
     if (replay) {
       if (!this.loads.has(replay.id)) { this.loads.set(replay.id, replay); this.loading++; }
-      this.send({ k: 'load', id: replay.id, recipe: replay.recipe, asset: replay.asset, quality: this.quality });
+      this.send({ k: 'load', id: replay.id, recipe: replay.recipe, asset: replay.asset, quality: this.quality, state: replay.state });
     }
   }
 
@@ -231,17 +276,20 @@ export class PhysicsClient {
     else this.core?.handle(m);
   }
 
-  /** Builds the toy for a recipe in the physics core. Resolves once the new mirror is installed. */
-  load(recipe: Recipe, asset: BodyAsset, quality: Quality): Promise<void> {
+  /**
+   * Builds the toy for a recipe in the physics core, or puts back one that was saved as it was (`state`). Resolves once
+   * the new mirror is installed: true, or false if the saved state did not fit and the toy is a new one.
+   */
+  load(recipe: Recipe, asset: BodyAsset, quality: Quality, state?: Frozen): Promise<boolean> {
     this.quality = quality;
     const id = this.nextId++;
     const sameMold = this.current !== null && this.current.asset === asset;
-    const rec: LoadRec = { id, recipe, asset };
-    const p = new Promise<void>((resolve, reject) => { rec.done = resolve; rec.fail = reject; });
+    const rec: LoadRec = { id, recipe, asset, state };
+    const p = new Promise<boolean>((resolve, reject) => { rec.done = () => resolve(!rec.lost); rec.fail = reject; });
     this.loads.set(id, rec);
     this.loading++;
     this.current = rec;
-    this.send({ k: 'load', id, recipe, asset: sameMold ? null : asset, quality });
+    this.send({ k: 'load', id, recipe, asset: sameMold ? null : asset, quality, state });
     return p;
   }
 
@@ -252,7 +300,25 @@ export class PhysicsClient {
   }
 
   reset(): void { this.send({ k: 'reset' }); }
+
+  /** The toy exactly as it is now, for putting away (null if it could not be done). */
+  freeze(): Promise<Frozen | null> {
+    const id = this.nextId++;
+    const p = new Promise<Frozen | null>((resolve) => this.frozen.set(id, resolve));
+    this.send({ k: 'freeze', id });
+    return p;
+  }
   tool(t: ToolOp): void { this.send({ k: 'tool', t }); }
+
+  /** Changes what is stuck on the toy without rebuilding it. */
+  setDecor(placed: Placed[]): void {
+    const w = this.world;
+    if (!w) return;
+    const list = placed.map((p) => ({ ...p }));
+    w.recipe.decor.placed = list;
+    w.decor.placed = outside(list); w.decor.n = 0;
+    this.send({ k: 'decor', placed: list, v: ++w.decorWant });
+  }
 
   /** Material lab standard press, measured in the core. */
   labPress(ray: Ray): Promise<LabOutcome> {
@@ -291,10 +357,19 @@ export class PhysicsClient {
         this.inflight = false;
         if (this.worker) this.applyMs += performance.now() - t0;
         this.onWorld?.(mirror);
+        // Only the first time: a worker that fails later starts the toy anew.
+        rec.lost = m.lost; rec.state = undefined;
         rec.done?.();
         break;
       }
       case 'lab': { const r = this.labs.get(m.id); this.labs.delete(m.id); r?.(m.result ? { result: m.result } : { why: m.why ?? 'cancelled' }); break; }
+      case 'failed': {
+        const rec = this.loads.get(m.id);
+        if (this.loads.delete(m.id)) this.loading--;
+        rec?.fail?.(new Error(m.message));
+        break;
+      }
+      case 'frozen': { const r = this.frozen.get(m.id); this.frozen.delete(m.id); r?.(m.state); break; }
       case 'error': console.error('[physics]', m.message); break;
     }
   }

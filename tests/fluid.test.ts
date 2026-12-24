@@ -53,6 +53,57 @@ describe('filling sacs', () => {
     expect(vmin).toBeGreaterThan(0.95); // the liquid does not compress, it moves
   });
 
+  it('a pressed sac gives way: it moves from the finger, spreads across it, keeps its liquid, and comes back', () => {
+    const w = new World(asset('ball'), sacRecipe((r) => { r.shells = []; r.filler.type = 'silicone'; Object.assign(r.fillings[0].sliders, { burst: 1, wall: 1 }); }), 'medium');
+    settle(w, 1);
+    const s = w.fluid.sacs[0], x = w.body.x, T = w.made.tet.tets, inSac = [...new Set([...s.tets].flatMap((t) => [T[t * 4], T[t * 4 + 1], T[t * 4 + 2], T[t * 4 + 3]]))];
+    // Middle of the sac measured from the far side of the toy (its back third), and how far it reaches along each axis.
+    const N = w.made.tet.nodes, back: number[] = []; for (let n = 0; n < N.length / 3; n++) if (N[n * 3 + 2] < -0.5) back.push(n);
+    const look = () => {
+      const c = [0, 1, 2].map((k) => back.reduce((q, n) => q + x[n * 3 + k], 0) / back.length), m = [0, 0, 0], sd = [0, 0, 0];
+      for (const n of inSac) for (let k = 0; k < 3; k++) m[k] += x[n * 3 + k] / inSac.length;
+      for (const n of inSac) for (let k = 0; k < 3; k++) sd[k] += (x[n * 3 + k] - m[k]) ** 2 / inSac.length;
+      return { at: m.map((v, k) => v - c[k]), size: sd.map(Math.sqrt), V: s.group.volume };
+    };
+    const a = look(), f = new FingerTool(w, 0, 0.3);
+    expect(f.begin({ ox: 0, oy: 1, oz: 5, dx: 0, dy: 0, dz: -1 })).toBe(true); // from the front, at its height
+    for (let i = 0; i < 100; i++) { f.update(null, Math.min(1, i / 40), 1 / 60); w.step(1 / 60); }
+    const b = look();
+    f.end();
+    for (let i = 0; i < 180; i++) { f.update(null, 0, 1 / 60); w.step(1 / 60); } // lifting off, and three seconds
+    const c = look();
+    note(`moved by the finger: z ${a.at[2].toFixed(3)} -> ${b.at[2].toFixed(3)} -> ${c.at[2].toFixed(3)}; size z ${a.size[2].toFixed(3)} -> ${b.size[2].toFixed(3)}, x ${a.size[0].toFixed(3)} -> ${b.size[0].toFixed(3)}; V ${(b.V / a.V).toFixed(3)}`);
+    expect(s.burst).toBe(false);
+    expect(b.at[2]).toBeLessThan(a.at[2] - 0.02); // towards the far side
+    expect(b.size[2]).toBeLessThan(a.size[2] * 0.95); expect(b.size[0]).toBeGreaterThan(a.size[0] * 1.01);
+    expect(b.V / a.V).toBeGreaterThan(0.95);
+    expect(Math.abs(c.at[2] - a.at[2])).toBeLessThan(Math.abs(b.at[2] - a.at[2]) * 0.2);
+  });
+
+  it('two fillings in one: the inner sac breaks into the outer one, whose wall then has to give before anything comes out', () => {
+    for (const [name, patch] of [
+      ['one inside the other', (r: Recipe) => { r.fillings = [{ ...defaultCapsule('jam', 0, 1, 0, 0.5), inner: { type: 'milk', color: '#ffffff', ratio: 0.55 } }]; }],
+      ['side by side, touching', (r: Recipe) => { r.fillings = [defaultCapsule('jam', -0.27, 1, 0, 0.32), defaultCapsule('milk', 0.27, 1, 0, 0.32)]; }],
+    ] as const) {
+      const w = new World(asset('ball'), sacRecipe((r) => { patch(r); r.shells = []; for (const c of r.fillings) Object.assign(c.sliders, { fill: 1, pressure: 0.5, burst: 0.25 }); }), 'medium');
+      const v0 = w.fluid.inside(); let joined = false;
+      const s = new SqueezeTool(w, 0, 1); s.begin(1, 0, 0.5);
+      for (let i = 0; i < 260; i++) {
+        s.update(Math.min(1, 0.2 + i / 90), 1 / 60); w.step(1 / 60);
+        const m = w.sacs; joined ||= m.some((q) => q.merged);
+        // Nothing gets out of a sac whose own wall is whole.
+        if (m.every((q) => q.merged || !q.burst)) expect(w.fluid.spill.n, name).toBe(0);
+        for (const q of m) expect(q.fill, name).toBeLessThan(1.02);
+      }
+      const kinds = new Set(Array.from(w.fluid.spill.comp.subarray(0, w.fluid.spill.n)));
+      note(`${name}: merged ${joined} spill ${w.fluid.spill.n} kinds ${[...kinds]} inside ${(w.fluid.inside() / v0).toFixed(2)}`);
+      expect(w.fluid.spill.n, name).toBeGreaterThan(40);
+      // What left and what is left add up to what was put in.
+      expect(Math.abs(w.fluid.lost() + w.fluid.sacs.reduce((a, q) => a + q.contents.reduce((b, c) => b + c.liquid + c.gas, 0), 0) - w.fluid.sacs.reduce((a, q) => a + q.start, 0))).toBeLessThan(1e-9);
+      if (name === 'one inside the other') { expect(joined).toBe(true); expect(kinds.size).toBe(2); }
+    }
+  });
+
   it('squeeze pressure scale (calibration log)', () => {
     for (const p of [0.3, 0.6, 1]) {
       const w = new World(asset('ball'), sacRecipe((r) => { r.fillings[0].sliders.burst = 1; r.fillings[0].sliders.wall = 1; }), 'medium');

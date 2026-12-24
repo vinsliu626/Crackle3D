@@ -2,19 +2,23 @@
 // of brittle shell layers (each its own fracture network) + loose fragments + embedded inclusions.
 // Fixed-step simulation, decoupled from rendering (see game/loop.ts).
 import type { BodyAsset } from '../geometry/build';
-import { layerAsset } from './layers';
-import { applyEmbedding, embedPoints, Embedding, TetLocator } from '../geometry/embed';
+import { layerAsset, layerMaterials } from './layers';
+import { applyEmbedding, barycentric, embedPoints, Embedding, TetLocator } from '../geometry/embed';
 import { computeNormals } from '../geometry/surface';
 import { rng } from '../geometry/sdf';
 import { SoftBody, Contactor, Grab } from './softbody';
 import { Shell, DetachRequest } from './shell';
-import { FragmentSystem } from './fragments';
+import { FragmentSystem, type Fragment } from './fragments';
 import { EventBus } from './events';
 import { raycastSurface } from './raycast';
 import { resolveShell, hexRGB, ResolvedFiller, ResolvedShell } from './materials';
 import { buildStructure, type CoreStructure } from './structure';
 import { FluidSystem, PARTICLE_BUDGET } from './fluid';
-import type { Recipe, ShellLayer } from '../game/recipe';
+import { Cutter, CUT_NODES, CUT_VERTS, type Blade, type Topology } from './cut';
+import type { ToolPose } from './protocol';
+import type { CutRegion } from '../geometry/capmesh';
+import type { Placed, Recipe, ShellLayer } from '../game/recipe';
+import { DecorSystem } from './decor';
 import { defaultShell } from '../game/recipe';
 
 export { hexRGB };
@@ -54,8 +58,16 @@ export class ShellLayerState {
   }
 }
 
+/** A hole a needle left: where it went in (made shape), the way out of the toy there, and how wide. */
+export interface Hole { x: number; y: number; z: number; nx: number; ny: number; nz: number; r: number; tri: number }
+
 export class World {
+  /** The toy's mesh. A cut replaces parts of it (cut.ts); the mold's own asset is never written to. */
   readonly asset: BodyAsset;
+  readonly cutter: Cutter;
+  holes: Hole[] = [];
+  /** Piece the holding hand has (only after a cut went all the way through). */
+  private heldPiece = 0;
   recipe!: Recipe;
   body!: SoftBody;
   /** Outermost shell layer (the ghost layer when the toy has no shell). */
@@ -73,8 +85,11 @@ export class World {
   /** Outermost layer's material. */
   shellMat!: ResolvedShell;
   hasShell = true;
+  /** Visible points: the first `visCount` are in use (cuts add some). */
   readonly vis: Float32Array;
   readonly visN: Float32Array;
+  visCount: number;
+  private visA: Float32Array; private visNA: Float32Array;
   inc!: Inclusions;
   quality: Quality = 'high';
   substeps = SUBSTEPS.high;
@@ -95,10 +110,13 @@ export class World {
   stats = { stepMs: 0, shellMs: 0, fragMs: 0, deformation: 0, volumeRatio: 1, maxStrain: 0 };
 
   constructor(asset: BodyAsset, recipe: Recipe, quality: Quality = 'high') {
-    this.asset = asset;
+    this.asset = { ...asset };
     const nv = asset.surface.positions.length / 3;
-    this.vis = new Float32Array(nv * 3);
-    this.visN = new Float32Array(nv * 3);
+    this.vis = new Float32Array((nv + CUT_VERTS) * 3);
+    this.visN = new Float32Array((nv + CUT_VERTS) * 3);
+    this.visCount = nv;
+    this.visA = this.vis.subarray(0, nv * 3); this.visNA = this.visN.subarray(0, nv * 3);
+    this.cutter = new Cutter(asset, this.asset, () => this.layers.map((L) => L.asset), () => this.body);
     this.setQuality(quality);
     this.load(recipe);
   }
@@ -119,10 +137,11 @@ export class World {
   /** (Re)builds all simulation state for a recipe. */
   load(recipe: Recipe): void {
     this.recipe = recipe;
+    this.cutter.reset(); this.sizeVis(); this.holes = []; this.holesVersion++; this.heldPiece = 0;
     this.structure = buildStructure(this.asset, recipe);
     this.filler = this.structure.mats[0];
     this.hasShell = recipe.shells.length > 0;
-    this.body = new SoftBody(this.asset.tet, this.filler);
+    this.body = new SoftBody(this.asset.tet, this.filler, CUT_NODES);
     if (this.structure.mats.length > 1) this.body.setMaterials(this.structure.mats, this.structure.tetMat);
     this.body.contactors = this.contactors;
     this.body.grabs = this.grabs;
@@ -131,6 +150,7 @@ export class World {
     this.tileBonds.clear();
     // The other hand holds the toy: centre of mass and orientation (solver-side springs, see SoftBody).
     this.body.setAnchorHere();
+    this.anchorMade = [this.body.anchor.x, this.body.anchor.z];
     this.body.anchor.on = this.body.orient.on = this.holding;
     this.buildLayers();
     for (const L of this.layers) { this.applyCoating(L); L.shell.reset(); }
@@ -153,18 +173,28 @@ export class World {
     this.structure.mats.forEach((m, i) => { m.creep = creeps[i]; });
     this.body.v.fill(0);
     this.body.captureMade();
-    this.made = this.body.snapshot();
+    this.fresh = this.body.snapshot();
     this.frags.clear();
     this.frags.stick = this.filler.stick;
     this.frags.exposedNode = (n) => this.exposedNode(n);
     this.buildInclusions();
     for (const c of this.contactors) c.active = false;
     for (const g of this.grabs) g.active = false;
+    this.tool = null; this.holding = true;
     this.time = 0; this.frame = 0; this.prevDeform = 0;
     this.skin();
     for (const L of this.layers) L.shell.calibrate(this.body, this.vis, this.visN);
     this.writeShell();
+    this.setDecor(recipe.decor.placed);
     this.refreshStats();
+  }
+
+  /** Decorations stuck on the outside. */
+  decor!: DecorSystem;
+  /** Sticks this set of decorations on the toy as it is now (the editor moves them about without rebuilding the toy). */
+  setDecor(placed: readonly Placed[]): void {
+    this.recipe.decor.placed = placed as Placed[];
+    this.decor = new DecorSystem(this, placed.filter((p) => p.nx !== undefined));
   }
 
   /** Shell layers from the recipe (innermost first), or one uncoated ghost layer for a toy without a shell. */
@@ -173,8 +203,9 @@ export class World {
     const list = r.shells.length ? r.shells : [defaultShell('sugar')];
     this.layers = list.map((s, i) => {
       const mat = resolveShell(s.type, s.sliders);
-      const la = layerAsset(A, i);
-      return new ShellLayerState(i, s, mat, new Shell(la, mat, i), la, r.shells.length > 0);
+      const la = layerAsset(A, i), sh = new Shell(la, mat, i);
+      sh.glue = s.glue === 0.5 ? 1 : Math.pow(2, (s.glue - 0.5) * 3.2);
+      return new ShellLayerState(i, s, mat, sh, la, r.shells.length > 0);
     });
     let off = 0;
     for (const L of this.layers) { L.shell.bendOffset = off; off += L.mat.thickness; }
@@ -199,7 +230,7 @@ export class World {
         // A crack in this layer loads the layer below at the same place (stress transfer through the interface).
         L.shell.onBreak = (bond) => {
           const q = L.bondBelow[bond];
-          if (q >= 0 && !below.shell.broken[q]) below.shell.conc[q] = Math.min(1.5, below.shell.conc[q] + 0.35);
+          if (q >= 0 && !below.shell.broken[q]) below.shell.conc[q] = Math.min(1.5, below.shell.conc[q] + 0.35 * L.shell.glue);
         };
       }
     }
@@ -257,7 +288,7 @@ export class World {
     const nf = this.body.nodeFriction, mats = this.body.mats, nm = this.body.nodeMat;
     for (let i = 0; i < nf.length; i++) {
       const o = this.outerAt(i);
-      nf[i] = o >= 0 ? this.layers[o].mat.friction : Math.min(1.2, mats[nm[i]].friction * 1.2);
+      nf[i] = o >= 0 ? this.layers[o].shell.matOf(this.layers[o].asset.tileOfNode[i]).friction : Math.min(1.2, mats[nm[i]].friction * 1.2);
     }
   }
 
@@ -281,9 +312,9 @@ export class World {
       (x, y, z, cache) => this.shellOpenAt(x, y, z, cache), (x, y, z) => this.nearestOpening(x, y, z), (i) => this.coatOn(i));
     const n = Math.min(recipe.shells.length, this.layers.length);
     for (let i = 0; i < n; i++) {
-      const L = this.layers[i], mat = resolveShell(recipe.shells[i].type, recipe.shells[i].sliders);
-      (L as { mat: ResolvedShell }).mat = mat;
-      L.shell.mat = mat;
+      const L = this.layers[i], mats = layerMaterials(recipe.shells[i]).mats;
+      (L as { mat: ResolvedShell }).mat = mats[0];
+      L.shell.setMats(mats);
     }
     this.shellMat = this.layers[this.layers.length - 1].mat;
     this.frags.stick = this.filler.stick;
@@ -319,6 +350,7 @@ export class World {
     const b = this.body;
     if (layers.length === 1) {
       b.skinW.set(layers[0].shell.skinW); b.bendW.set(layers[0].shell.bendW);
+      this.cutSkin();
       return;
     }
     const K = b.skinK, Bk = b.bendK, ne = b.skinW.length;
@@ -327,12 +359,19 @@ export class World {
       for (const L of layers) { w += (L.k / K) * L.shell.skinW[e]; bw += (L.b / Bk) * L.shell.bendW[e]; }
       b.skinW[e] = w; b.bendW[e] = bw;
     }
+    this.cutSkin();
     const nr = b.nodeRigid;
     for (let i = 0; i < b.n; i++) {
       let r = 0;
       for (const L of layers) { const t = L.asset.tileOfNode[i]; if (t >= 0 && L.shell.coated[t]) r = Math.max(r, L.rigid); }
       nr[i] = r;
     }
+  }
+
+  /** No coating holds across a cut. */
+  private cutSkin(): void {
+    const b = this.body, C = b.skinCut;
+    if (C) for (let e = 0; e < C.length; e++) if (C[e]) b.skinW[e] = b.bendW[e] = 0;
   }
 
   private applyCoating(L: ShellLayerState): void {
@@ -346,14 +385,19 @@ export class World {
     }
     sh.thick.fill(1);
     for (let t = 0; t < sh.tileCount; t++) { sh.color[t * 3] = base[0]; sh.color[t * 3 + 1] = base[1]; sh.color[t * 3 + 2] = base[2]; }
-    if (!L.real || !s.strokes.length) return;
-    const amount = new Float32Array(sh.tileCount);
+    sh.tileMat.fill(0);
+    if (!L.real || !s.strokes.length) { sh.setMats([L.mat]); return; }
+    const base1 = Uint8Array.from(sh.coated), amount = new Float32Array(sh.tileCount), { types, mats } = layerMaterials(s), wiped = new Uint8Array(sh.tileCount), set = new Float32Array(sh.tileCount);
     for (const k of s.strokes) {
-      const c = hexRGB(k.color);
+      const c = hexRGB(k.color), mi = k.m ? types.indexOf(k.m) : -1;
       for (let t = 0; t < sh.tileCount; t++) {
         const d = Math.hypot(T.centroid[t * 3] - k.x, T.centroid[t * 3 + 1] - k.y, T.centroid[t * 3 + 2] - k.z);
         if (d > k.r) continue;
         const f = (1 - d / k.r) * k.amount;
+        if (k.th === 0) { if (f > 0.25) { wiped[t] = 1; amount[t] = 0; set[t] = 0; } continue; }
+        if (f > 0.12) wiped[t] = 0;
+        if (mi >= 0 && f > 0.12) sh.tileMat[t] = mi;
+        if (k.th !== undefined) { const from = set[t] || sh.thick[t]; set[t] = from + (k.th - from) * Math.min(1, f * 1.6); }
         amount[t] += f;
         const q = Math.min(1, f * 1.2);
         sh.color[t * 3] += (c[0] - sh.color[t * 3]) * q;
@@ -364,9 +408,13 @@ export class World {
     for (let t = 0; t < sh.tileCount; t++) {
       if (s.coverage === 'painted') sh.coated[t] = amount[t] > 0.15 ? 1 : 0;
       else if (s.coverage !== 'full' && amount[t] > 0.15) sh.coated[t] = 1;
+      if (wiped[t]) sh.coated[t] = 0;
       // Extra coats thicken the shell locally (uneven thickness is real: it changes strength and stiffness).
-      if (amount[t] > 0) sh.thick[t] = Math.min(2.2, 0.6 + amount[t] * 0.55);
+      if (set[t]) sh.thick[t] = Math.min(2.5, Math.max(0.3, set[t]));
+      // On a dipped coat every stroke adds; a brushed-on one starts thin.
+      else if (amount[t] > 0) sh.thick[t] = Math.min(2.2, (base1[t] ? 1 : 0.6) + amount[t] * 0.55);
     }
+    sh.setMats(mats);
   }
 
   private buildInclusions(): void {
@@ -434,8 +482,15 @@ export class World {
 
   /** Full reset of the toy to its freshly made state (shell intact again). */
   reset(): void {
+    if (this.cutter.active) {
+      this.cutter.reset(); this.sizeVis();
+      if (this.incMade) { this.inc.embed.tet.set(this.incMade.tet); this.inc.embed.w.set(this.incMade.w); this.incMade = null; }
+    }
+    if (this.cutter.pieces > 1 || this.body.held) { this.body.anchor.x = this.anchorMade[0]; this.body.anchor.z = this.anchorMade[1]; }
+    this.holes = []; this.holesVersion++; this.heldPiece = 0;
+    this.body.unsplit();
     this.fluid.reset();
-    this.body.restore(this.made);
+    this.body.restore(this.fresh);
     for (const L of this.layers) { L.shell.reset(); L.shell.skinDirty = true; }
     this.updateSkin(true);
     this.updateMatFriction();
@@ -443,13 +498,15 @@ export class World {
     this.inc.popped.fill(0);
     for (const c of this.contactors) c.active = false;
     for (const g of this.grabs) g.active = false;
+    this.tool = null; this.holding = true;
     this.prevDeform = 0;
     this.keepSurf();
     this.skin();
     this.writeShell();
+    this.decor.reset();
     this.refreshStats();
   }
-  private made!: Float64Array;
+  private fresh!: Float64Array;
 
   /** Stats describe the current toy also right after a load or reset, not the state before it (lab readings). */
   private refreshStats(): void {
@@ -460,9 +517,171 @@ export class World {
 
   /** Visual skinning: physics nodes -> high-res surface positions and normals. */
   private skin(): void {
-    applyEmbedding(this.asset.visEmbed, this.body.tets, this.body.x, this.vis);
-    computeNormals(this.vis, this.asset.surface.indices, this.visN);
+    applyEmbedding(this.asset.visEmbed, this.body.tets, this.body.x, this.visA);
+    computeNormals(this.visA, this.asset.surface.indices, this.visNA);
   }
+  private sizeVis(): void {
+    const n = this.asset.surface.positions.length;
+    this.visCount = n / 3;
+    this.visA = this.vis.subarray(0, n); this.visNA = this.visN.subarray(0, n);
+  }
+
+  // --- Cutting (tools.ts drives it) ------------------------------------------------------------------------------
+
+  private incMade: Embedding | null = null;
+  private anchorMade = [0, 0];
+
+  /** Sets a blade (made shape) against the piece under visible triangle `tri`. */
+  cutBegin(blade: Blade, tri: number): boolean { return this.cutter.begin(blade, this.tetAt(tri)); }
+
+  /** The blade has passed through `region`: opens what it reached. Returns the new cut area and whether it is through. */
+  cutAdvance(region: CutRegion): { area: number; done: boolean } {
+    if (!this.incMade) this.incMade = { tet: this.inc.embed.tet.slice(), w: this.inc.embed.w.slice() };
+    const r = this.cutter.advance(region, {
+      shell: (near) => { if (this.hasShell) for (const L of this.layers) L.shell.slice(near, this.bus); },
+      faces: (list) => this.fluid.openFaces(list, this.bus),
+    });
+    if (r.area <= 0) return r;
+    this.cutter.rebindPoints(this.inc.rest, this.inc.embed);
+    this.sizeVis();
+    if (this.hasShell) { this.updateSkin(true); this.updateMatFriction(); }
+    this.regroup();
+    return r;
+  }
+
+  /** Separate pieces move on their own: the hand keeps the largest, the others lie free. */
+  private regroup(): void {
+    const C = this.cutter, b = this.body;
+    if (C.pieces < 2) { b.pieceOf = null; b.setHeld(null); return; }
+    const vol = new Float64Array(C.pieces);
+    for (let t = 0; t < b.nT; t++) vol[C.piece[t]] += b.v00[t];
+    b.pieceOf = new Int32Array(b.nCap);
+    for (let t = 0; t < b.nT; t++) for (let k = 0; k < 4; k++) b.pieceOf[b.tets[t * 4 + k]] = C.piece[t];
+    let big = 0;
+    for (let i = 1; i < vol.length; i++) if (vol[i] > vol[big]) big = i;
+    this.hold(big, false);
+  }
+
+  private hold(piece: number, asIs: boolean): void {
+    const b = this.body, P = b.pieceOf;
+    if (!P) return;
+    this.heldPiece = piece;
+    const H = new Uint8Array(b.nCap);
+    for (let i = 0; i < b.n; i++) if (P[i] === piece) H[i] = 1;
+    b.setHeld(H, asIs);
+    b.setAnchorHere();
+  }
+
+  /** A tool touches the toy at visible triangle `tri`: the hand takes the piece that belongs to. */
+  touchPiece(tri: number): void {
+    if (this.cutter.pieces < 2) return;
+    const p = this.cutter.piece[this.tetAt(tri)];
+    if (p !== this.heldPiece) this.hold(p, true);
+  }
+
+  // --- Needle, peeling, scraping (hand.ts drives them) -------------------------------------------------------------
+
+  /** Where the hand tool is, for drawing it (null = none in use). */
+  tool: ToolPose | null = null;
+  /** The cut mesh for the view (null = whole) and a number that changes with it. */
+  /** The mold's own mesh, as it was before any cut. */
+  get made(): BodyAsset { return this.cutter.made; }
+  get topo(): Topology | null { return this.cutter.topology(); }
+  get topoVersion(): number { return this.cutter.version; }
+
+  /** What a hand tool does right now, for the continuous sounds (TOOLS index, speed, force 0..1). */
+  toolState = { kind: 0, speed: 0, force: 0 };
+  /** Bumped whenever a hole is added or they are gone. */
+  holesVersion = 0;
+
+  /** Tet that contains a world point now, or -1. */
+  tetAtPoint(x: number, y: number, z: number): number {
+    const T = this.body.tets, X = this.body.x, b = [0, 0, 0, 0];
+    for (let t = 0; t < this.body.nT; t++) {
+      const o = T[t * 4] * 3;
+      if (Math.abs(X[o] - x) > 0.6 || Math.abs(X[o + 1] - y) > 0.6 || Math.abs(X[o + 2] - z) > 0.6) continue;
+      barycentric(X, T, t, x, y, z, b);
+      if (Math.min(b[0], b[1], b[2], b[3]) > -1e-3) return t;
+    }
+    return -1;
+  }
+
+  /** Tile of a layer nearest to a point of the made surface. */
+  tileAt(layer: number, x: number, y: number, z: number): number { return this.nearestTile(this.layers[layer], x, y, z); }
+  /** Is a tile cracked on some side already? */
+  loose(layer: number, tile: number): boolean { return this.layers[layer].shell.loose(tile); }
+
+  /** Outermost attached shell tile at a point of the made surface: [layer, tile], or null on the bare core. */
+  tileUnder(x: number, y: number, z: number): [number, number] | null {
+    if (!this.hasShell) return null;
+    for (let i = this.layers.length - 1; i >= 0; i--) {
+      const L = this.layers[i], t = this.nearestTile(L, x, y, z);
+      if (L.shell.coated[t] && L.shell.attached[t]) return [i, t];
+    }
+    return null;
+  }
+
+  /** A needle breaks the surface at `hit` (a raycast result): the tiles there crack and a hole stays. */
+  pierce(hit: ArrayLike<number>, r: number, energy: number): void {
+    let surf = 0, layer = 0;
+    if (this.hasShell) for (const L of this.layers) {
+      const t = this.nearestTile(L, hit[6], hit[7], hit[8]);
+      if (!L.shell.coated[t] || !L.shell.attached[t]) continue;
+      L.shell.puncture(t, this.bus);
+      surf = 2; layer = L.index;
+    }
+    const N = this.asset.surface.normals, I = this.asset.surface.indices, v = I[hit[9] * 3] * 3;
+    if (this.holes.length >= 60) this.holes.shift();
+    this.holes.push({ x: hit[6], y: hit[7], z: hit[8], nx: N[v], ny: N[v + 1], nz: N[v + 2], r, tri: hit[9] });
+    this.holesVersion++;
+    this.bus.emit('Pierce', hit[0], hit[1], hit[2], energy, r, 0, surf, surf ? layer : 0);
+  }
+
+  /** The needle's tip goes through tet `t` (see FluidSystem.puncture for `path`): the material there is torn up. */
+  pierceTet(t: number, path: number[]): void {
+    this.body.weaken([t], 0.35);
+    this.fluid.puncture(t, path, this.bus);
+    const inc = this.inc;
+    for (let i = 0; i < inc.count; i++) if (inc.embed.tet[i] === t && inc.kind[i] === 0 && !inc.popped[i]) this.popBubble(i, 0.8);
+  }
+
+  /** Pulls a sheet of shell off and returns the loose piece. */
+  peel(layer: number, tile: number, radius: number): Fragment | null {
+    const L = this.layers[layer], tiles = L.shell.pullOff(tile, radius, this.bus);
+    if (!tiles.length) return null;
+    this.updateSkin(); this.updateMatFriction();
+    return this.spawnFragment({ tiles, vx: 0, vy: 0, vz: 0, energy: 0.15, peel: true }, layer);
+  }
+
+  /** An edge (contactor `c`) drags over the toy by `dist` this step. Returns what it scrapes: shell 2 or core 0, and the material code. */
+  scrapeUnder(c: Contactor, dist: number, force: number, vx: number, vy: number, vz: number): [number, number] {
+    let surf = 0, mat = 0;
+    if (this.hasShell) for (let i = this.layers.length - 1; i >= 0; i--) {
+      const L = this.layers[i], T = L.asset.tiles, sh = L.shell, V = this.vis;
+      if (!L.real) continue;
+      let hit = false;
+      for (let t = 0; t < sh.tileCount; t++) {
+        if (!sh.coated[t] || !sh.attached[t]) continue;
+        const v = T.verts[(T.vertStart[t] + T.vertStart[t + 1]) >> 1] * 3;
+        if (c.dist(V[v], V[v + 1], V[v + 2]) > c.radius + 0.1) continue;
+        if (!hit) mat = i + 4 * sh.tileMat[t];
+        hit = true;
+        sh.scrape(t, dist * (0.4 + force));
+      }
+      if (hit) { surf = 2; break; }
+    }
+    this.fluid.scrape(c, vx, vy, vz);
+    return [surf, mat];
+  }
+
+  private popBubble(i: number, energy: number): void {
+    const inc = this.inc;
+    inc.popped[i] = 1; inc.popAt[i] = this.time;
+    this.bus.emit('BubblePop', inc.pos[i * 3], inc.pos[i * 3 + 1], inc.pos[i * 3 + 2], energy, inc.scale[i], 0, 0);
+  }
+
+  /** Tet behind a visible triangle. */
+  tetAt(tri: number): number { return this.asset.visEmbed.tet[this.asset.surface.indices[tri * 3]]; }
 
   /** Advance one fixed frame (dt seconds). Tools must have set their contactors before this call. */
   step(dt: number): void {
@@ -483,7 +702,7 @@ export class World {
     // Loading rate for fracture: how fast the contact force changed.
     let pressing = false, speed = 0;
     for (const c of this.contactors) if (c.active && c.touching) { pressing = true; speed = Math.max(speed, Math.min(1, c.slip / 6)); }
-    for (const g of this.grabs) if (g.active) pressing = true;
+    for (const g of this.grabs) if (g.active && !g.still) pressing = true;
     this.detachList.length = 0;
     if (this.hasShell) {
       this.rubShell();
@@ -503,6 +722,7 @@ export class World {
     const t2 = performance.now();
     this.frags.step(dt, body, this.contactors, this.bus, this.time);
     for (const L of this.layers) this.frags.write(L.top, L.bot, L.N, L.index);
+    this.decor.step(dt, this.contactors, this.bus, this.time);
     this.inclusions();
     this.continuous(dt);
     this.time += dt;
@@ -523,7 +743,7 @@ export class World {
       const sn = this.body.surfNodes;
       for (let k = 0; k < sn.length; k++) {
         const i = sn[k];
-        const d = Math.hypot(x[i * 3] - c.cx, x[i * 3 + 1] - c.cy, x[i * 3 + 2] - c.cz);
+        const d = c.shape ? c.dist(x[i * 3], x[i * 3 + 1], x[i * 3 + 2]) : Math.hypot(x[i * 3] - c.cx, x[i * 3 + 1] - c.cy, x[i * 3 + 2] - c.cz);
         if (d >= c.radius * 1.3) continue;
         // Rubbing works on the outermost attached layer there (layer 0's tile on bare spots, where rub does nothing).
         const L = this.layers[Math.max(0, this.outerAt(i))];
@@ -532,17 +752,19 @@ export class World {
     }
   }
 
-  private spawnFragment(d: DetachRequest, layer: number): void {
+  private spawnFragment(d: DetachRequest, layer: number): Fragment {
     const L = this.layers[layer], T = L.asset.tiles;
     const copies: number[] = [];
     let area = 0;
     for (const t of d.tiles) { for (let k = T.vertStart[t]; k < T.vertStart[t + 1]; k++) copies.push(k); area += T.area[t]; }
     const kick = 0.25 + d.energy * 1.0;
-    const f = this.frags.create(d.tiles, copies, L.top, L.bot, L.N, d.vx, d.vy, d.vz, kick, 1.4, L.mat.thickness, area, layer);
+    const m = L.shell.matOf(d.tiles[0]), code = layer + 4 * L.shell.tileMat[d.tiles[0]];
+    const f = this.frags.create(d.tiles, copies, L.top, L.bot, L.N, d.vx, d.vy, d.vz, kick, 1.4, L.shell.h[d.tiles[0]], area, layer, code);
     const p = f.pos;
-    if (d.peel) this.bus.emit('ShellPeel', p[0], p[1], p[2], Math.min(1, 0.3 + d.energy), Math.sqrt(area), 0, 2, layer);
-    if (d.tiles.length >= 3 || d.energy > 0.5) this.bus.emit('ShellBreak', p[0], p[1], p[2], Math.min(1, 0.35 + d.tiles.length * 0.06 + d.energy * 0.4), Math.sqrt(area), 0, 2, layer);
-    if (L.mat.powder > 0) this.bus.emit('Powder', p[0], p[1], p[2], Math.min(1, L.mat.powder * (0.3 + d.energy)), Math.sqrt(area), 0, 2, layer);
+    if (d.peel) this.bus.emit('ShellPeel', p[0], p[1], p[2], Math.min(1, 0.3 + d.energy), Math.sqrt(area), 0, 2, code);
+    if (d.tiles.length >= 3 || d.energy > 0.5) this.bus.emit('ShellBreak', p[0], p[1], p[2], Math.min(1, 0.35 + d.tiles.length * 0.06 + d.energy * 0.4), Math.sqrt(area), 0, 2, code);
+    if (m.powder > 0) this.bus.emit('Powder', p[0], p[1], p[2], Math.min(1, m.powder * (0.3 + d.energy)), Math.sqrt(area), 0, 2, code);
+    return f;
   }
 
   /** Writes per-copy shell vertex positions for every attached tile of every layer. */
@@ -552,7 +774,6 @@ export class World {
     for (const L of this.layers) {
       const sh = L.shell, T = L.asset.tiles;
       const top = L.top, bot = L.bot, nrm = L.N;
-      const th = L.mat.thickness;
       // Inner offset per copy: the outer layer sits on the coated, attached layers below it.
       let off: Float32Array | null = null;
       if (L.index > 0) {
@@ -563,7 +784,7 @@ export class World {
           let o = 0;
           for (let j = 0; j < L.index; j++) {
             const D = this.layers[j], t = D.asset.tileOfVert[v];
-            if (t >= 0 && D.shell.coated[t] && D.shell.attached[t]) o += D.mat.thickness * D.shell.thick[t];
+            if (t >= 0 && D.shell.coated[t] && D.shell.attached[t]) o += D.shell.vertH[v];
           }
           off[k] = o;
         }
@@ -576,11 +797,10 @@ export class World {
           continue;
         }
         const mode = sh.needsFit[t];
-        const tt = th * sh.thick[t];
-        const Rf = sh.fitR, o9 = t * 9, cx = sh.fitC[t * 3], cy = sh.fitC[t * 3 + 1], cz = sh.fitC[t * 3 + 2];
+        const H = sh.vertH, Rf = sh.fitR, o9 = t * 9, cx = sh.fitC[t * 3], cy = sh.fitC[t * 3 + 1], cz = sh.fitC[t * 3 + 2];
         const rx = sh.restC[t * 3], ry = sh.restC[t * 3 + 1], rz = sh.restC[t * 3 + 2];
         for (let k = s; k < e; k++) {
-          const v = T.verts[k] * 3, o = k * 3;
+          const v = T.verts[k] * 3, o = k * 3, tt = H[T.verts[k]];
           let flex = 1;
           if (mode === 2) flex = 0;
           else if (mode === 1) {
@@ -645,7 +865,7 @@ export class World {
     const mx = c.ex - c.sx, my = c.ey - c.sy, mz = c.ez - c.sz;
     let sum = 0, n = 0;
     for (let k = 0; k < sn.length; k++) {
-      const o = sn[k] * 3, ux = x[o] - c.cx, uy = x[o + 1] - c.cy, uz = x[o + 2] - c.cz, d = Math.hypot(ux, uy, uz);
+      const o = sn[k] * 3, ux = x[o] - c.cx, uy = x[o + 1] - c.cy, uz = x[o + 2] - c.cz, d = c.shape ? c.dist(x[o], x[o + 1], x[o + 2]) : Math.hypot(ux, uy, uz);
       if (d > r || d < 1e-6) continue;
       const vx = x[o] - P[k * 3] - mx, vy = x[o + 1] - P[k * 3 + 1] - my, vz = x[o + 2] - P[k * 3 + 2] - mz;
       const vn = (vx * ux + vy * uy + vz * uz) / d;
@@ -682,7 +902,7 @@ export class World {
       shellContact = Math.max(shellContact, this.shellNear(c));
       pan += c.cx; n++;
     }
-    for (const g of this.grabs) if (g.active) pressure = Math.max(pressure, 0.5);
+    for (const g of this.grabs) if (g.active && !g.still) pressure = Math.max(pressure, 0.5);
     const deform = body.deformation();
     const rate = (deform - this.prevDeform) / dt;
     this.prevDeform = deform;
@@ -701,6 +921,7 @@ export class World {
     cs.outflow = this.fluid.stats.outflow;
     cs.slosh = this.fluid.stats.slosh;
     cs.sacLoad = this.fluid.stats.sacLoad;
+    cs.tool = this.toolState.kind; cs.toolSpeed = this.toolState.speed; cs.toolForce = this.toolState.force;
     this.stats.deformation = deform;
     this.stats.volumeRatio = cs.volumeRatio;
     if (cs.rebound > 0.02) {
@@ -763,7 +984,7 @@ export class World {
     for (const L of this.layers) {
       if (!L.real) continue;
       const t = L.asset.tileOfNode[i];
-      if (t >= 0 && L.shell.coated[t] && L.shell.attached[t]) d += L.mat.thickness;
+      if (t >= 0 && L.shell.coated[t] && L.shell.attached[t]) d += L.shell.h[t];
     }
     return d;
   }
@@ -820,7 +1041,7 @@ export class World {
     let tot = 0, on = 0, top = -1;
     for (let k = 0; k < sn.length; k += 2) {
       const i = sn[k];
-      const d = Math.hypot(x[i * 3] - c.cx, x[i * 3 + 1] - c.cy, x[i * 3 + 2] - c.cz);
+      const d = c.shape ? c.dist(x[i * 3], x[i * 3 + 1], x[i * 3 + 2]) : Math.hypot(x[i * 3] - c.cx, x[i * 3 + 1] - c.cy, x[i * 3 + 2] - c.cz);
       if (d > c.radius * 1.4) continue;
       tot++;
       const o = this.outerAt(i);
@@ -836,9 +1057,9 @@ export class World {
   }
 
   center(): [number, number, number] {
-    const x = this.body.x, n = this.body.n;
-    let cx = 0, cy = 0, cz = 0;
-    for (let i = 0; i < n; i++) { cx += x[i * 3]; cy += x[i * 3 + 1]; cz += x[i * 3 + 2]; }
+    const x = this.body.x, H = this.body.held;
+    let cx = 0, cy = 0, cz = 0, n = 0;
+    for (let i = 0; i < this.body.n; i++) { if (H && !H[i]) continue; cx += x[i * 3]; cy += x[i * 3 + 1]; cz += x[i * 3 + 2]; n++; }
     return [cx / n, cy / n, cz / n];
   }
 

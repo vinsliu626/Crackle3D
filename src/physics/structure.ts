@@ -5,7 +5,7 @@
 import type { BodyAsset } from '../geometry/build';
 import type { Recipe, Capsule, CoreRegion } from '../game/recipe';
 import type { Bounds } from '../geometry/tetmesh';
-import { resolveCore, resolveFilling, FILLINGS, type ResolvedFiller, type ResolvedFilling, type FillingType } from './materials';
+import { cured, resolveCore, resolveFilling, FILLINGS, type ResolvedFiller, type ResolvedFilling, type FillingType } from './materials';
 
 /** One fluid compartment: a filling sac (or a fluid core / region). */
 export interface Compartment {
@@ -94,7 +94,7 @@ const coreFillingFor = (r: ResolvedFiller): FillingType => (r.fluid === 'gas' ? 
 export function buildStructure(a: BodyAsset, r: Recipe): CoreStructure {
   const nT = a.tet.tets.length / 4, nbr = a.tetNbr, depth = a.tetDepth;
   const beads = r.decor.beads;
-  const mats: ResolvedFiller[] = [resolveCore(r.filler.type, r.filler.sliders, r.filler.blend, beads)];
+  const mats: ResolvedFiller[] = [cured(resolveCore(r.filler.type, r.filler.sliders, r.filler.blend, beads), r.filler.cure)];
   const tetMat = new Uint8Array(nT);
   const notes: string[] = [];
   const c = [0, 0, 0];
@@ -102,7 +102,7 @@ export function buildStructure(a: BodyAsset, r: Recipe): CoreStructure {
   // Regions, in order (later ones win where they overlap).
   for (const g of r.regions) {
     const mi = mats.length;
-    mats.push(resolveCore(g.type, g.sliders, g.blend, beads));
+    mats.push(cured(resolveCore(g.type, g.sliders, g.blend, beads), r.filler.cure));
     let any = 0;
     for (let t = 0; t < nT; t++) {
       centroid(a, t, c);

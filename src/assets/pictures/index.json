@@ -1,4 +1,54 @@
 {
+ "adorn": {
+  "cols": 8,
+  "ids": [
+   "star",
+   "heart",
+   "flower",
+   "bow",
+   "fruit",
+   "sprinkle",
+   "pearl",
+   "bead",
+   "crystal",
+   "glitter",
+   "eyes",
+   "smile",
+   "ears",
+   "wings",
+   "cream",
+   "chip"
+  ]
+ },
+ "bench": {
+  "cols": 8,
+  "ids": [
+   "mold",
+   "knife",
+   "bowl",
+   "stick",
+   "dropper",
+   "syringe",
+   "lamp",
+   "brush",
+   "spray",
+   "spatula",
+   "roller",
+   "palette",
+   "tweezers",
+   "bag"
+  ]
+ },
+ "coat": {
+  "cols": 5,
+  "ids": [
+   "brush",
+   "spray",
+   "spatula",
+   "roller",
+   "wipe"
+  ]
+ },
  "core": {
   "cols": 8,
   "ids": [
@@ -38,6 +88,41 @@
    "bubbles",
    "chips",
    "fruit"
+  ]
+ },
+ "demo": {
+  "cols": 6,
+  "ids": [
+   "strawberry",
+   "strawberry-in",
+   "choco-cream",
+   "choco-cream-in",
+   "rainbow",
+   "rainbow-in",
+   "crystal-jelly",
+   "crystal-jelly-in",
+   "paw",
+   "paw-in",
+   "honey-pudding",
+   "honey-pudding-in",
+   "macaron",
+   "macaron-in",
+   "galaxy",
+   "galaxy-in",
+   "bead-bear",
+   "bead-bear-in",
+   "cake",
+   "cake-in",
+   "egg",
+   "egg-in",
+   "ice-blueberry",
+   "ice-blueberry-in",
+   "donut",
+   "donut-in",
+   "orange",
+   "orange-in",
+   "lava",
+   "lava-in"
   ]
  },
  "face": {
@@ -84,6 +169,29 @@
    "airpocket"
   ]
  },
+ "finish": {
+  "cols": 5,
+  "ids": [
+   "matte",
+   "gloss",
+   "pearl",
+   "metal",
+   "glow"
+  ]
+ },
+ "mode": {
+  "cols": 8,
+  "ids": [
+   "solid",
+   "gradient",
+   "rainbow",
+   "marble",
+   "galaxy",
+   "pearl",
+   "metal",
+   "neon"
+  ]
+ },
  "mold": {
   "cols": 8,
   "ids": [
@@ -120,6 +228,20 @@
    "bubbleball",
    "gem",
    "rainbow"
+  ]
+ },
+ "paint": {
+  "cols": 8,
+  "ids": [
+   "brush",
+   "air",
+   "splat",
+   "drip",
+   "stamp-star",
+   "stamp-heart",
+   "stamp-flower",
+   "stamp-dot",
+   "erase"
   ]
  },
  "pattern": {
@@ -165,6 +287,25 @@
    "crystal",
    "flex",
    "rainbow"
+  ]
+ },
+ "tool": {
+  "cols": 8,
+  "ids": [
+   "finger",
+   "squeeze",
+   "knead",
+   "stretch",
+   "twist",
+   "ball",
+   "cut",
+   "poke",
+   "peel",
+   "scrape",
+   "plate",
+   "roller",
+   "tweezers",
+   "extrude"
   ]
  }
 }

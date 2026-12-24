@@ -1,27 +1,33 @@
-// Screens and HUD (plain DOM). Hash routes: #/home #/play #/asmr #/endless #/diy #/collection #/lab #/settings.
-import type { App } from '../app';
-import { FILLERS, FILLINGS, SHELLS, SHELL_ADV_KEYS, FillerType, ShellType } from '../physics/materials';
-import { MOLD_IDS, getMold } from '../geometry/molds';
-import { Recipe, ShellLayer, LIMITS, defaultRecipe, defaultShell, outerShell, cloneRecipe, newId, FILLER_TYPES, SHELL_TYPES, FaceKind, sanitizeRecipe } from '../game/recipe';
+// Screens and HUD (plain DOM). Hash routes: #/home #/play #/asmr #/endless #/diy #/demos #/collection #/lab #/settings.
+import { layerAt, type App } from '../app';
+import { FILLERS, SHELLS, FillerType, ShellType } from '../physics/materials';
+import { MOLD_IDS } from '../geometry/molds';
+import { Recipe, defaultRecipe, defaultShell, outerShell, cloneRecipe, newId, FILLER_TYPES, SHELL_TYPES, sanitizeRecipe } from '../game/recipe';
 import { DIY_STEPS, DIY_NAMES, DiyStep, applyMold, previewRecipe } from '../game/diy';
-import { listToys, saveToy, deleteToy, duplicateToy, getMeta, setMeta, exportJSON, importJSON, shareLink, parseShare, clearAll, SavedToy } from '../store/saves';
+import { randomRecipe } from '../game/demos';
+import { listToys, loadBroken, saveBroken, saveToy, getMeta, setMeta, exportJSON, importJSON, shareLink, parseShare, clearAll, type SavedToy } from '../store/saves';
+import { demoCards, shellSummary, toyCard, type GalleryCtx } from './gallery';
 import type { Quality } from '../physics/world';
-import { h, slider, color, select, toggleRow, download } from './dom';
+import type { Frozen } from '../physics/freeze';
+import { h, slider, range, select, toggleRow, download } from './dom';
+import { dropper } from './colorpick';
+import type { Touch } from './ctx';
+import { SHELL_SLIDERS, coatAt, newShellUi, shellPanel } from './shellpanel';
+import { newPaintUi, paintAt, paintPanel, type PaintCtx } from './paintpanel';
+import { adornAt, adornPanel, newAdornUi } from './adornpanel';
+import { structPanel } from './structpanel';
+import { BenchUi } from './benchui';
+import { demoldPanel, mixPanel } from './mixpanel';
+import { rack } from './rack';
+import { CHANNELS, DEFAULT_MIX } from '../audio/engine';
 import { moldPanel, newMoldUi, sculptAt, type MoldCtx } from './moldpanel';
 import { corePanel } from './corepanel';
 import { fillPanel, newFillUi, placeSac, type FillCtx } from './fillpanel';
 import { History } from '../game/history';
-import { COVERAGE, FACES, PARTICLES, PATTERNS } from '../game/choices';
-import { options, pictured } from './pictures';
+import { HAND_TOOLS, PARTICLES } from '../game/choices';
+import { picture, pictured } from './pictures';
 
 const FILLER_SLIDERS: ['soft' | 'elastic' | 'viscous' | 'rebound' | 'density', string, string][] = [['soft', '软硬', '越高越软，按得越深'], ['elastic', '弹性', '越高回弹越有力'], ['viscous', '黏滞', '越高越慢、越黏'], ['rebound', '回弹速度', '越高越快恢复原形'], ['density', '密度', '越高越重、越沉']];
-const SHELL_SLIDERS: ['hardness' | 'thickness' | 'brittle' | 'tough' | 'adhesion', string, string][] = [['hardness', '硬度', '越硬越脆响、越难压'], ['thickness', '厚度', '越厚越结实、声音越低'], ['brittle', '脆性', '越脆裂纹走得越快'], ['tough', '韧性', '越韧越不容易碎'], ['adhesion', '附着力', '越高碎片越难剥落']];
-
-const SHELL_ADV: [(typeof SHELL_ADV_KEYS)[number], string, string][] = [
-  ['strength', '断裂强度', '越高要越大的力才会裂'], ['energy', '断裂能', '越高裂纹越难延伸，碎片越大'], ['chip', '碎片大小', '越高崩下来的碎片越大'],
-  ['rough', '表面粗糙', '越高越磨砂、摩擦声越明显'], ['clarity', '透明度', '越高越透'], ['gloss', '光泽', '越高越亮'], ['cure', '固化程度', '没固化好的壳又软又韧，几乎不脆'],
-];
-
 export class UI {
   private screen = '';
   private hud: { el: HTMLElement; frame: () => void } | null = null;
@@ -38,6 +44,13 @@ export class UI {
   private lastState = '';
   private moldUi = newMoldUi();
   private fillUi = newFillUi();
+  private shellUi = newShellUi();
+  private paintUi = newPaintUi();
+  private adornUi = newAdornUi();
+  private bench!: BenchUi;
+  /** DIY: the list of all parts instead of the step's own panel; a cut through the toy (offset, turn). */
+  private structOn = false;
+  private cutAt: { offset: number; turn: number } | null = null;
   /** DIY advanced mode: every physical parameter, not just the main sliders. */
   private diyAdvanced = localStorage.getItem('crackle.diyAdvanced') === '1';
   private readonly coarse = matchMedia('(pointer: coarse)');
@@ -56,44 +69,53 @@ export class UI {
     this.app.audio.setVolume(Number(localStorage.getItem('crackle.volume') ?? 0.85), localStorage.getItem('crackle.muted') === '1');
     this.app.audio.settings.samples = localStorage.getItem('crackle.samples') !== '0';
     this.app.audio.setTone(Number(localStorage.getItem('crackle.tone') ?? 0.5));
+    try { const m = JSON.parse(localStorage.getItem('crackle.mix') ?? '{}') as Record<string, unknown>; this.app.audio.setMix(Object.fromEntries(CHANNELS.flatMap(([c]) => (typeof m[c] === 'number' && Number.isFinite(m[c]) ? [[c, Math.min(1, Math.max(0, m[c] as number))]] : [])))); } catch { /* damaged entry: as mixed */ }
   }
 
   async init(): Promise<void> {
     const last = await getMeta<Recipe>('last');
-    if (last) { this.recipe = sanitize(last); await this.app.loadRecipe(this.recipe); this.applied = this.recipe; }
+    if (last) { this.recipe = sanitize(last); await this.make(); }
     else this.applied = null;
     this.route();
   }
 
+  /** Puts the current recipe's toy on the mat: a new one, or the one that was put away half broken. */
+  private make(state?: Frozen): Promise<void> {
+    const r = this.applied = this.recipe;
+    return this.app.loadRecipe(r, state).catch((e: Error) => { if (this.recipe === r) this.toast(`这个捏捏做不出来：${e.message}`); });
+  }
   private go(hash: string): void { if (location.hash === hash) this.route(); else location.hash = hash; }
 
   private route(): void {
     const hash = location.hash || '#/home';
     const shared = parseShare(hash);
-    if (shared) { this.recipe = shared; this.applied = shared; void this.app.loadRecipe(shared); this.toast('已打开分享的捏捏，可在完成页保存到收藏'); history.replaceState(null, '', '#/play'); this.show('play'); return; }
+    if (shared) { this.recipe = shared; void this.make(); this.toast('已打开分享的捏捏，可在完成页保存到收藏'); history.replaceState(null, '', '#/play'); this.show('play'); return; }
     const name = hash.slice(2).split('/')[0] || 'home';
-    this.show(['home', 'play', 'asmr', 'endless', 'diy', 'collection', 'lab', 'settings'].includes(name) ? name : 'home');
+    this.show(['home', 'play', 'asmr', 'endless', 'diy', 'demos', 'collection', 'lab', 'settings'].includes(name) ? name : 'home');
   }
 
   private show(name: string): void {
     this.screen = name;
     this.hud = null;
-    this.app.input.paint = null;
-    this.app.input.pinchMode = false;
-    this.app.input.squeezeHeld = false;
+    this.app.input.paint = this.app.input.paintEnd = null;
+    this.touch = this.picking = null; this.xrayOn = false; this.cutAt = null; this.structOn = false;
+    dropper.pick = name === 'diy' ? (done) => { this.picking = done; this.hold(); this.toast('点捏捏，取那里的颜色'); } : null;
+    this.app.input.tool = 'finger';
     this.app.labCancel();
+    this.app.station = null; this.app.bench.hand = null; this.app.bench.touch = null; this.app.input.hover = null;
     // Leaving the DIY filling step: solid again (every other way out of it reloads the toy anyway).
-    if (name !== 'diy') this.app.setXray(false);
+    this.app.setLook({ xray: false, section: null, painting: [] });
     this.root.replaceChildren(this.toastEl);
     document.body.dataset.screen = name;
     this.frame(name);
-    if (name !== 'diy' && name !== 'lab' && this.applied !== this.recipe) { void this.app.loadRecipe(this.recipe); this.applied = this.recipe; }
+    if (name !== 'diy' && name !== 'lab' && this.applied !== this.recipe) void this.make();
     if (name === 'diy' || name === 'lab') this.applied = null;
     switch (name) {
       case 'home': this.home(); break;
       case 'play': case 'endless': this.play(name); break;
       case 'asmr': this.asmr(); break;
       case 'diy': this.diy(); break;
+      case 'demos': this.demos(); break;
       case 'collection': void this.collection(); break;
       case 'lab': this.lab(); break;
       case 'settings': this.settingsScreen(); break;
@@ -104,8 +126,10 @@ export class UI {
   private frame(name: string): void {
     const phone = matchMedia('(max-width: 760px)').matches;
     const panel = name === 'diy' || name === 'lab';
-    if (phone) this.app.stage.setShift(0, panel ? 0.22 : name === 'home' ? 0.22 : 0);
-    else this.app.stage.setShift(name === 'home' ? 0.17 : panel ? -Math.min(0.2, 200 / window.innerWidth) : 0, 0);
+    const folded = name === 'diy' && !!this.root.querySelector('.diy.folded');
+    if (phone) this.app.stage.setShift(0, folded ? 0.05 : panel ? 0.24 : name === 'home' ? 0.22 : 0);
+    // The middle of what the panel (and the tool rack, on the other side) leaves free.
+    else this.app.stage.setShift(name === 'home' ? 0.17 : folded ? 0.03 : name === 'diy' ? -Math.min(0.16, 126 / window.innerWidth) : panel ? -Math.min(0.2, 200 / window.innerWidth) : 0, 0);
   }
 
   toast(msg: string): void {
@@ -140,11 +164,12 @@ export class UI {
     const menu = h('nav', { class: 'home-menu', 'aria-label': '主菜单' },
       h('button', { class: 'btn primary big', onclick: () => this.go('#/play') }, '开始解压'),
       h('button', { class: 'btn big', onclick: () => this.go('#/diy') }, 'DIY 工作台'),
+      h('button', { class: 'btn big', onclick: () => this.go('#/demos') }, '示范配方'),
       h('button', { class: 'btn big', onclick: () => this.go('#/collection') }, '我的收藏'),
-      h('button', { class: 'btn big', onclick: () => this.go('#/lab') }, '材质实验室'),
       h('div', { class: 'row' },
         h('button', { class: 'btn', onclick: () => this.go('#/asmr') }, '纯 ASMR'),
         h('button', { class: 'btn', onclick: () => this.go('#/endless') }, '无限脆壳'),
+        h('button', { class: 'btn', onclick: () => this.go('#/lab') }, '材质实验室'),
         h('button', { class: 'btn', onclick: () => this.go('#/settings') }, '设置')),
     );
     this.root.append(h('section', { class: 'home' },
@@ -158,15 +183,24 @@ export class UI {
     const coarse = matchMedia('(pointer: coarse)').matches;
     const meter = h('div', { class: 'meter-fill' });
     const stat = h('div', { class: 'stat' });
-    const squeeze = h('button', { class: 'chip', 'aria-pressed': 'false', onclick: () => toggle('squeeze') }, '两侧挤压');
-    const pinch = h('button', { class: 'chip', 'aria-pressed': 'false', onclick: () => toggle('pinch') }, '拉扯');
-    const toggle = (k: 'squeeze' | 'pinch') => {
-      const inp = this.app.input;
-      if (k === 'squeeze') { inp.squeezeHeld = !inp.squeezeHeld; inp.pinchMode = false; }
-      else { inp.pinchMode = !inp.pinchMode; inp.squeezeHeld = false; }
-      squeeze.setAttribute('aria-pressed', String(inp.squeezeHeld));
-      pinch.setAttribute('aria-pressed', String(inp.pinchMode));
-    };
+    const plain = coarse
+      ? '长按压深 · 双指捏合挤压、张开拉扯、平移转视角'
+      : '左键按住越久压得越深 · 拖动揉搓 · 右键拖动转视角 · 滚轮缩放 · 空格两侧挤压 · Shift 拖动拉扯';
+    const hint = h('p', { class: 'hint' }, plain);
+    const strip = h('div', { class: 'toolstrip', role: 'group', 'aria-label': '解压工具' }, ...HAND_TOOLS.map(([id, name, tip]) => {
+      const b = h('button', { class: 'tool' + (id === 'finger' ? ' on' : ''), 'aria-pressed': String(id === 'finger'), title: tip, onclick: () => {
+        this.app.input.tool = id;
+        hint.textContent = id === 'finger' ? plain : tip;
+        for (const c of strip.children) { c.classList.toggle('on', c === b); c.setAttribute('aria-pressed', String(c === b)); }
+        b.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+      } }, picture('tool', id), h('span', null, name));
+      return b;
+    }));
+    const look = (k: 'section' | 'xray', name: string) => h('button', { class: 'chip', 'aria-pressed': 'false', onclick: (e: Event) => {
+      const on = k === 'section' ? !this.app.look.section : !this.app.look.xray;
+      this.app.setLook(k === 'section' ? { section: on ? { offset: 0, turn: 0 } : null } : { xray: on });
+      (e.currentTarget as HTMLElement).setAttribute('aria-pressed', String(on));
+    } }, name);
     const el = h('section', { class: 'hud' },
       h('header', { class: 'topbar' },
         h('button', { class: 'icon-btn', 'aria-label': '返回首页', onclick: () => this.go('#/home') }, '‹'),
@@ -174,22 +208,27 @@ export class UI {
         h('button', { class: 'icon-btn', 'aria-label': '设置', onclick: () => this.go('#/settings') }, '⚙')),
       h('aside', { class: 'side' },
         h('button', { class: 'chip', onclick: () => { this.app.resetToy(); this.toast('已恢复成刚做好的样子'); } }, '重置'),
-        squeeze, pinch,
+        look('section', '剖面'), look('xray', '透视'),
         h('button', { class: 'chip', onclick: () => this.app.stage.resetView() }, '视角复位'),
-        h('button', { class: 'chip', onclick: () => void this.saveCurrent() }, '收藏'),
-        h('button', { class: 'chip', onclick: () => this.go('#/diy') }, '改造')),
+        h('button', { class: 'chip', title: '把配方放进收藏，随时能照着再做一个', onclick: () => void this.saveCurrent() }, '收藏'),
+        mode === 'play' ? h('button', { class: 'chip', title: '连同现在的裂纹、碎片和流出来的夹心一起存下，以后接着捏', onclick: () => void this.putAway() }, '存进度') : null,
+        h('button', { class: 'chip', onclick: () => this.edit(this.recipe) }, '改造'),
+        mode === 'play' && this.rolled === this.recipe.id ? h('button', { class: 'chip on', onclick: () => this.roll() }, '再随机') : null),
       h('footer', { class: 'bottom' },
         h('div', { class: 'meter', 'aria-label': '按压力度' }, meter),
-        stat,
-        h('p', { class: 'hint' }, coarse
-          ? '单指按住越久压得越深 · 拖动揉搓 · 双指捏合挤压 · 双指张开拉伸 · 双指平移转视角'
-          : '左键按住越久压得越深 · 拖动揉搓 · 右键拖动转视角 · 滚轮缩放 · 空格两侧挤压 · Shift 拖动拉扯')));
+        stat, hint, strip));
     this.root.append(el);
+    let calm = 0;
     this.hud = {
       el, frame: () => {
         const w = this.app.world, s = this.app.loop.stats;
+        if (this.whole?.of !== this.recipe) {
+          calm = !this.app.loadsPending && this.app.viewMirror === w && w.recipe.id === this.recipe.id && !w.cracks && this.app.input.mode === 'idle' ? calm + 1 : 0;
+          if (calm === 24) { const of = this.recipe; void this.app.captureThumb().then((thumb) => { if (!this.app.world.cracks) this.whole = { of, thumb }; }); }
+        }
         meter.style.transform = `scaleX(${this.app.input.pressure.toFixed(3)})`;
         const parts = [`裂纹 ${w.cracks}`, `碎片 ${w.frags.count}`];
+        if (w.pieces > 1) parts.push(`切成 ${w.pieces} 块`);
         if (w.sacs.length) {
           const whole = w.sacs.filter((q) => !q.burst && !q.merged), burst = w.sacs.length - whole.length;
           const load = whole.reduce((a, q) => Math.max(a, q.load), 0);
@@ -210,10 +249,55 @@ export class UI {
   }
 
   private async saveCurrent(): Promise<void> {
-    const thumb = await this.app.captureThumb();
-    await saveToy(this.recipe, thumb);
+    const thumb = this.whole?.of === this.recipe ? this.whole.thumb : await this.app.captureThumb();
+    try { await saveToy(this.recipe, thumb); } catch { this.toast(NO_ROOM); return; }
     await setMeta('last', this.recipe);
     this.toast(`「${this.recipe.name}」已放进收藏`);
+  }
+
+  /** The toy being played with, before anything happened to it: the picture its recipe is saved with. */
+  private whole: { of: Recipe; thumb: string } | null = null;
+
+  /** Puts the toy away as it is now: cracks, pieces, cuts and what ran out. */
+  private async putAway(): Promise<void> {
+    this.app.input.cancelAll();
+    const r = this.recipe, thumb = await this.app.captureThumb(), cracks = this.app.world.cracks, state = await this.app.phys.freeze();
+    if (!state) { this.toast('没存上，再点一次试试'); return; }
+    try { await saveBroken(r, state, { thumb, cracks, whole: this.whole?.of === r ? this.whole.thumb : '' }); } catch { this.toast(NO_ROOM); return; }
+    await setMeta('last', r);
+    this.toast(`「${r.name}」现在的样子存好了，在收藏里点「接着捏」`);
+  }
+
+  // --- Ready-made toys, and what the cards of both walls do ---
+  private readonly gallery: GalleryCtx = {
+    play: (r) => { this.recipe = r; void setMeta('last', r); this.go('#/play'); },
+    edit: (r) => this.edit(r),
+    resume: (t) => void this.resume(t),
+    share: (r) => void this.copy(shareLink(r)),
+  };
+  /** Opens a recipe in the workbench, at the step it was left at if it is the one that is open there. */
+  private edit(r: Recipe): void {
+    void getMeta<{ recipe: Recipe; step: DiyStep }>('draft').then((d) => setMeta('draft', { recipe: r, step: d?.recipe?.id === r.id ? d.step : 'mold' })).then(() => this.go('#/diy'));
+  }
+  private async resume(t: SavedToy): Promise<void> {
+    const state = await loadBroken(t.id);
+    this.recipe = cloneRecipe(t.recipe);
+    void setMeta('last', this.recipe);
+    const made = this.make(state ?? undefined);
+    this.go('#/play');
+    await made;
+    if (!state || !this.app.asSaved) this.toast('当时的样子放不回来了，给你做了一个新的');
+  }
+  private rolled = '';
+  /** Dice: a whole toy made up on the spot. */
+  private roll(): void { const r = randomRecipe(); this.rolled = r.id; this.gallery.play(r); this.toast(`随机做出了「${r.name}」`); }
+  private demos(): void {
+    this.root.append(h('section', { class: 'page' }, this.bar('示范配方'),
+      h('div', { class: 'row tools' }, h('button', { class: 'btn primary', onclick: () => this.roll() }, '随机做一个'), h('p', { class: 'small' }, '每一个都是普通的 DIY 配方，拿来改什么都行。图片是游戏里真的捏出来拍的。')),
+      h('div', { class: 'cards wide' }, ...demoCards(this.gallery))));
+  }
+  private bar(title: string): HTMLElement {
+    return h('header', { class: 'topbar' }, h('button', { class: 'icon-btn', 'aria-label': '返回首页', onclick: () => this.go('#/home') }, '‹'), h('div', { class: 'title' }, title), h('span'));
   }
 
   // --- DIY -----------------------------------------------------------------------------------------
@@ -224,23 +308,43 @@ export class UI {
 
   private diy(): void {
     const panel = h('div', { class: 'panel-body' });
-    const tabs = h('nav', { class: 'steps', 'aria-label': 'DIY 步骤' });
-    let page = '';
+    const tabs = h('nav', { class: 'steps', 'aria-label': 'DIY 步骤' }), viewBar = h('div', { class: 'viewbar' });
+    const struct = h('button', { class: 'chip mode', title: '从外到里的所有层', onclick: () => { this.structOn = !this.structOn; page = ''; render(); this.preview(true); } }, '结构');
+    const tools = h('nav', { class: 'rack', 'aria-label': '工具架' });
+    let page = '', at: DiyStep | '' = '';
+    const go = (s: DiyStep) => { this.structOn = false; this.diyStep = s; render(); this.preview(true); };
     const render = () => {
-      tabs.replaceChildren(...DIY_STEPS.map((s, i) => h('button', { class: 'step' + (s === this.diyStep ? ' on' : ''), onclick: () => { this.diyStep = s; render(); this.preview(true); } }, h('b', null, String(i + 1)), DIY_NAMES[s])));
-      panel.replaceChildren(this.diyPanel(render));
+      if (at !== this.diyStep) { at = this.diyStep; this.bench.opened(at); }
+      tabs.replaceChildren(...DIY_STEPS.map((s, i) => h('button', { class: 'step' + (s === this.diyStep ? ' on' : ''), onclick: () => go(s) }, h('b', null, String(i + 1)), DIY_NAMES[s])));
+      panel.replaceChildren(this.structOn ? structPanel(this.fillCtx(render), (step, i) => {
+        this.structOn = false; this.diyStep = step;
+        if (step === 'shell' && i !== undefined) this.shellUi.sel = i;
+        if (step === 'filling' && i !== undefined) this.fillUi.sel = i;
+        render(); this.preview(true);
+      }) : this.diyPanel(render));
+      struct.classList.toggle('on', this.structOn); struct.setAttribute('aria-pressed', String(this.structOn));
+      this.viewBar(viewBar);
       // A new step or tab starts at its top; an edit within one keeps its place.
       const now = this.diyStep + (this.diyStep === 'mold' ? this.moldUi.tab : '');
       if (now !== page) { page = now; panel.scrollTop = 0; }
-      const filling = this.diyStep === 'filling';
-      // Every step change is followed by a reload, which draws the toy anew: no extra redraw here.
-      this.app.setXray(filling && this.fillUi.xray, false);
+      this.look(false);
       const sculpt = this.diyStep === 'mold' && this.moldUi.tab === 'shape' && this.moldUi.sculpt.on;
-      this.app.input.paint = this.diyStep === 'shell' && this.brush.on ? (x, y, z) => this.paintStroke(x, y, z)
-        : filling && this.recipe.fillings.length ? (x, y, z) => placeSac(this.fillCtx(render), this.fillUi, x, y, z)
-        : sculpt ? (x, y, z) => sculptAt(this.moldCtx(render), this.moldUi, this.app.world.asset.bounds, x, y, z) : null;
+      this.touch = this.structOn ? null : this.diyStep === 'shell' && this.shellUi.on ? (t) => coatAt(this.fillCtx(render), this.shellUi, t)
+        : this.diyStep === 'paint' ? (t) => paintAt(this.paintCtx(render), this.paintUi, t)
+        : this.diyStep === 'adorn' ? (t) => adornAt(this.paintCtx(render), this.adornUi, t)
+        : this.diyStep === 'filling' && this.fillUi.tool === 'hand' && this.recipe.fillings.length ? (t) => placeSac(this.fillCtx(render), this.fillUi, ...t.p)
+        : sculpt ? (t) => sculptAt(this.moldCtx(render), this.moldUi, this.app.world.asset.bounds, ...t.p) : null;
+      this.hold();
+      this.bench.sync();
+      const left = tools.scrollLeft; tools.replaceChildren(...rack(this.structOn ? null : this.bench.current(), (id) => { this.structOn = false; this.bench.pick(id); })); tools.scrollLeft = left;
+      const cur = tools.querySelector<HTMLElement>('.on'); if (cur && tools.scrollWidth > tools.clientWidth && (cur.offsetLeft < tools.scrollLeft || cur.offsetLeft + cur.offsetWidth > tools.scrollLeft + tools.clientWidth)) tools.scrollLeft = cur.offsetLeft - tools.clientWidth / 2 + 32;
       if (!sculpt) this.moldUi.sculpt.last = null;
     };
+    this.bench = new BenchUi(this.app, {
+      recipe: () => this.recipe, edit: (fn, delay) => this.moldCtx(render).edit(fn, delay), rerender: () => render(), toast: (m) => this.toast(m), step: () => this.diyStep, goto: go,
+      away: () => this.structOn || !!this.picking, mold: this.moldUi, fill: this.fillUi, shell: this.shellUi, paint: this.paintUi, adorn: this.adornUi,
+    });
+    const fold = h('button', { class: 'fold', 'aria-label': '收起或展开面板', 'aria-expanded': 'true', onclick: () => { const on = el.classList.toggle('folded'); fold.setAttribute('aria-expanded', String(!on)); this.frame('diy'); } });
     const undo = h('button', { class: 'icon-btn', 'aria-label': '撤销', title: '撤销', onclick: () => this.undoRedo(-1, render) }, '↶');
     const redo = h('button', { class: 'icon-btn', 'aria-label': '重做', title: '重做', onclick: () => this.undoRedo(1, render) }, '↷');
     this.undoBar = () => { undo.disabled = !this.history.canUndo; redo.disabled = !this.history.canRedo; };
@@ -249,8 +353,9 @@ export class UI {
         h('button', { class: 'icon-btn', 'aria-label': '返回首页', onclick: () => this.go('#/home') }, '‹'),
         h('div', { class: 'title' }, 'DIY 工作台'),
         h('div', { class: 'tools' }, undo, redo,
-          h('button', { class: 'icon-btn', 'aria-label': '新做一个', title: '新做一个', onclick: () => { this.recipe = defaultRecipe('ball'); this.diyStep = 'mold'; render(); this.preview(true); } }, '＋'))),
-      h('aside', { class: 'panel' }, tabs, h('div', { class: 'mode-row' },
+          h('button', { class: 'icon-btn', 'aria-label': '随机做一个', title: '随机做一个（可以撤销）', onclick: () => { this.recipe = randomRecipe(); at = ''; render(); this.preview(true); } }, '⚄'),
+          h('button', { class: 'icon-btn', 'aria-label': '新做一个', title: '新做一个', onclick: () => { this.recipe = defaultRecipe('ball'); at = ''; go('mold'); } }, '＋'))),
+      viewBar, tools, h('aside', { class: 'panel' }, fold, tabs, h('div', { class: 'mode-row' }, struct,
         h('button', { class: 'chip mode' + (this.diyAdvanced ? ' on' : ''), 'aria-pressed': String(this.diyAdvanced), title: '高级模式显示每一个物理参数', onclick: (e: Event) => {
           this.diyAdvanced = !this.diyAdvanced; localStorage.setItem('crackle.diyAdvanced', this.diyAdvanced ? '1' : '0');
           (e.currentTarget as HTMLElement).classList.toggle('on', this.diyAdvanced); (e.currentTarget as HTMLElement).setAttribute('aria-pressed', String(this.diyAdvanced)); render();
@@ -258,44 +363,83 @@ export class UI {
     this.root.append(el);
     let shown = '';
     this.hud = { el, frame: () => {
+      this.bench.frame();
       // Structure notes of the toy on screen (a sac too small or too close to the edge...).
       const n = this.diyStep === 'filling' ? this.app.world.notes.join('；') : '';
       if (n !== shown) { shown = n; this.fillNotes.textContent = n; }
     } };
+    this.whole = null;
+    this.app.stale(); // the toy on the mat may have been played with
     void this.loadDraft().then(() => { this.history.clear(); this.lastState = JSON.stringify(this.recipe); this.undoBar?.(); render(); this.preview(true); });
+  }
+
+  // --- The toy in the editor: how it is looked at, and what a finger on it does ---
+  /** What the current step does with a finger on the toy (null: turn it, press it). */
+  private touch: ((t: Touch) => void) | null = null;
+  private picking: ((hex: string) => void) | null = null;
+  private hold(): void {
+    const I = this.app.input;
+    if (!this.touch && !this.picking) { I.paint = null; return; }
+    I.paintEvery = this.diyStep === 'paint' || this.diyStep === 'shell' ? 0.016 : 0.05;
+    I.paint = (x, y, z, nx, ny, nz, first) => {
+      if (this.picking) { if (first) { const done = this.picking; this.picking = null; done(this.app.colorAt(x, y, z)); this.hold(); } return; }
+      const [rx, rz] = this.app.stage.right();
+      this.touch?.({ p: [x, y, z], n: [nx, ny, nz], first, across: [rx, 0, rz] });
+    };
+    // The whole stroke is one step to undo.
+    I.paintEnd = () => { if (this.diyStep === 'paint' || this.diyStep === 'shell') this.preview(true); };
+  }
+
+  /** See-through and cut-open views; the filling step starts see-through. A reload redraws the toy anyway (`redraw` false). */
+  private look(redraw = true): void {
+    const xray = !this.cutAt && this.fillUi.xray && (this.diyStep === 'filling' || this.structOn || this.xrayOn);
+    this.app.setLook({ xray, section: this.cutAt ? { ...this.cutAt } : null }, redraw);
+  }
+  private xrayOn = false;
+  private viewBar(bar: HTMLElement): void {
+    const c = this.cutAt, again = () => { this.look(); this.viewBar(bar); };
+    bar.replaceChildren(
+      h('div', { class: 'row' },
+        h('button', { class: 'chip' + (c ? ' on' : ''), 'aria-pressed': String(!!c), title: '切开看里面的每一层（只是看，不会真的切坏）', onclick: () => { this.cutAt = c ? null : { offset: 0, turn: 0 }; again(); } }, '剖面'),
+        c ? null : h('button', { class: 'chip' + (this.app.look.xray ? ' on' : ''), 'aria-pressed': String(this.app.look.xray), title: '把外面画成半透明', onclick: () => { const on = !this.app.look.xray; this.xrayOn = on; this.fillUi.xray = on || this.diyStep !== 'filling'; if (!on && this.diyStep === 'filling') this.fillUi.xray = false; again(); } }, '透视'),
+        h('button', { class: 'chip', onclick: () => this.app.stage.resetView() }, '视角复位')),
+      ...(c ? [range('切在哪里', c.offset, -0.95, 0.95, (v) => { c.offset = v; this.look(); }), range('转一转', c.turn, -Math.PI, Math.PI, (v) => { c.turn = v; this.look(); }, (v) => `${Math.round((v * 180) / Math.PI)}°`)] : []));
+  }
+
+  private paintCtx(rerender: () => void): PaintCtx {
+    return {
+      ...this.fillCtx(rerender),
+      skin: () => this.app.world.made.surface,
+      layerAt: ([x, y, z]) => layerAt(this.app.world, x, y, z),
+      lay: (list) => {
+        const need = [...new Set(list.map((d) => d.layer))].filter((l) => !this.app.paint.get(l));
+        this.app.dab(list);
+        if (need.length) this.app.setLook({ painting: [...new Set([...this.app.look.painting, ...need])] });
+      },
+      relayer: () => this.preview(true),
+    };
   }
 
   private readonly fillNotes = h('p', { class: 'small warn', role: 'status' });
   private fillCtx(rerender: () => void): FillCtx {
-    return { ...this.moldCtx(rerender), bounds: () => this.app.world.asset.bounds, setXray: (on) => this.app.setXray(on), advanced: this.diyAdvanced };
+    return { ...this.moldCtx(rerender), bounds: () => this.app.world.asset.bounds, setXray: () => this.look(), tune: () => this.bench.sync(), advanced: this.diyAdvanced };
   }
 
-  private brush = { on: false, size: 0.22, color: '#ff8fa6' };
-  /** Shell layer being edited (index into recipe.shells, innermost 0). */
-  private layerSel = 0;
-  /** Material a brush stroke coats with when the toy has no layer yet (the last layer taken off, or sugar). */
-  private paintType: ShellType = 'sugar';
-
-  private selLayer(): ShellLayer | null {
-    const L = this.recipe.shells;
-    if (!L.length) return null;
-    this.layerSel = Math.min(Math.max(0, this.layerSel), L.length - 1);
-    return L[this.layerSel];
-  }
-
-  private paintStroke(x: number, y: number, z: number): void {
-    let s = this.selLayer();
-    if (!s) { s = { ...defaultShell(this.paintType, this.brush.color), coverage: 'painted' }; this.recipe.shells.push(s); this.layerSel = 0; }
-    if (s.strokes.length >= LIMITS.strokes) { this.toast('笔刷次数已满'); return; }
-    s.strokes.push({ x, y, z, r: this.brush.size, color: this.brush.color, amount: 0.6 });
-    this.preview(false, 120);
-  }
-
-  /** Applies the working recipe to the simulated toy (debounced) and autosaves the draft. */
+  /**
+   * Applies the working recipe to the simulated toy and autosaves the draft. Waits until `delay` ms have passed without
+   * another change; a negative delay lets changes that keep coming (a stroke of a brush) show every -delay ms.
+   */
   private preview(now: boolean, delay = 220): void {
-    clearTimeout(this.reloadTimer);
-    const run = () => { this.noteChange(); return this.app.loadRecipe(previewRecipe(this.recipe, this.diyStep)).catch((e: Error) => this.toast(`做不出来：${e.message}`)); };
-    if (now) run(); else this.reloadTimer = window.setTimeout(run, delay);
+    const run = () => {
+      this.reloadTimer = 0;
+      if (delay >= 0 || this.app.input.mode !== 'paint') this.noteChange();
+      const only = this.diyStep === 'paint' && typeof this.paintUi.layer === 'number' ? this.paintUi.layer + 1 : Infinity;
+      return this.app.show(previewRecipe(this.recipe, this.diyStep, only)).then(() => { if (this.screen === 'diy') this.bench.shown(); }).catch((e: Error) => this.toast(`做不出来：${e.message}`));
+    };
+    if (now || delay >= 0 || !this.reloadTimer) {
+      clearTimeout(this.reloadTimer);
+      if (now) run(); else this.reloadTimer = window.setTimeout(run, Math.abs(delay));
+    }
     clearTimeout(this.draftTimer);
     this.draftTimer = window.setTimeout(() => void setMeta('draft', { recipe: this.recipe, step: this.diyStep }), 600);
   }
@@ -306,50 +450,27 @@ export class UI {
     switch (this.diyStep) {
       case 'mold': return h('div', null, moldPanel(this.moldCtx(rerender), this.moldUi), this.next(rerender));
       case 'filler': return h('div', null, corePanel({ ...this.moldCtx(rerender), bounds: () => this.app.world.asset.bounds, advanced: this.diyAdvanced }), this.next(rerender));
+      case 'mix': return h('div', null, mixPanel({ ...this.paintCtx(rerender), startPour: () => void this.bench.startPour(), stopPour: (d) => this.bench.stopPour(d), pickTool: (t) => this.bench.pickMix(t) }, this.bench.mix, this.bench.live), this.next(rerender));
       case 'filling': return h('div', null, fillPanel(this.fillCtx(rerender), this.fillUi, this.fillNotes), this.next(rerender));
       case 'decor': return h('div', null,
-        h('p', { class: 'lead' }, '装饰会嵌进填充物里，跟着软体一起变形；气泡挤压到一定程度会被挤破。'),
+        h('p', { class: 'lead' }, '颗粒会混进填充物里，跟着软体一起变形；气泡挤压到一定程度会被挤破。贴在外面的装饰在后面「贴装饰」那一步。'),
         ...PARTICLES.map(([k, label]) => pictured('decor', k, slider(label, r.decor[k], (v) => { r.decor[k] = v; changed(); }))),
         slider('颗粒大小', r.decor.particleSize, (v) => { r.decor.particleSize = v; changed(); }),
-        h('h3', null, '表情'),
-        options('face', FACES.map(([id, name]) => ({ id, name, on: r.decor.face === id })), (id) => { r.decor.face = id as FaceKind; rerender(); changed(); }),
-        h('h3', null, '脆壳花纹'),
-        options('pattern', PATTERNS.map(([id, name]) => ({ id, name, on: r.decor.pattern === id })), (id) => { r.decor.pattern = id; rerender(); changed(); }),
         this.next(rerender));
-      case 'demold': return h('div', null,
-        h('p', { class: 'lead' }, '填充已经定型。脱模后它会自己在垫子上坐稳，你可以先感受一下没有壳的手感。'),
-        h('button', { class: 'btn primary', onclick: () => { this.app.resetToy(); this.toast('啵——脱模成功'); } }, '脱模'),
-        this.next(rerender));
-      case 'shell': {
-        const sl = this.selLayer();
-        const layers = h('div', { class: 'row' },
-          ...r.shells.map((L, i) => h('button', { class: 'chip' + (i === this.layerSel ? ' on' : ''), onclick: () => { this.layerSel = i; rerender(); } }, `第${i + 1}层 ${SHELLS[L.type].name}`)),
-          r.shells.length < LIMITS.shells ? h('button', { class: 'chip', onclick: () => { r.shells.push(defaultShell(sl?.type ?? 'sugar', sl?.color ?? '#ff8fa6')); this.layerSel = r.shells.length - 1; rerender(); changed(); } }, '+ 外面再裹一层') : null,
-          sl ? h('button', { class: 'chip danger', onclick: () => { this.paintType = sl.type; r.shells.splice(this.layerSel, 1); rerender(); changed(); } }, '去掉这层') : null);
-        return h('div', null,
-        h('p', { class: 'lead' }, '给它裹脆壳，可以一层一层往外裹。每层有自己的裂纹网络：外层碎了，里层不一定碎。'),
-        layers,
-        !sl ? h('p', { class: 'lead' }, '现在没有壳：软软的直接捏。点「外面再裹一层」开始裹壳，或打开笔刷只涂一部分。') : h('div', null,
-          options('shell', SHELL_TYPES.map((id) => ({ id, name: SHELLS[id].name, on: id === sl.type })), (id) => { sl.type = id as ShellType; rerender(); changed(); }),
-          h('h3', null, '裹在哪里'),
-          options('cover', COVERAGE.map(([id, name]) => ({ id, name, on: sl.coverage === id })), (id) => { sl.coverage = id as ShellLayer['coverage']; if (id === 'painted') this.brush.on = true; rerender(); changed(); }, 'four'),
-          sl.coverage === 'top' || sl.coverage === 'bottom' ? slider('覆盖高度', sl.cover, (v) => { sl.cover = v; changed(); }) : null,
-          color('壳色', sl.color, (v) => { sl.color = v; changed(); }),
-          ...SHELL_SLIDERS.map(([k, label, tip]) => slider(label, sl.sliders[k], (v) => { sl.sliders[k] = v; changed(); }, tip)),
-          ...(this.diyAdvanced ? SHELL_ADV.map(([k, label, tip]) => slider(label, sl.sliders[k] ?? (k === 'cure' ? 1 : 0.5), (v) => { sl.sliders[k] = v; changed(); }, tip)) : [])),
-        h('h3', null, '笔刷（在捏捏上涂抹，多涂几层会更厚）'),
-        h('div', { class: 'row' },
-          h('button', { class: 'chip' + (this.brush.on ? ' on' : ''), onclick: () => { this.brush.on = !this.brush.on; rerender(); } }, this.brush.on ? '笔刷开' : '笔刷关'),
-          h('button', { class: 'chip', onclick: () => { if (sl) sl.strokes = []; changed(); this.toast('已清除这层的笔刷'); } }, '清除笔刷')),
-        color('笔刷色', this.brush.color, (v) => { this.brush.color = v; }),
-        slider('笔刷大小', (this.brush.size - 0.08) / 0.4, (v) => { this.brush.size = 0.08 + v * 0.4; }),
-        this.next(rerender));
-      }
+      case 'demold': return h('div', null, demoldPanel({ ...this.fillCtx(rerender), close: () => this.bench.closeAgain(), pullBoth: () => this.bench.pullBoth() }, this.bench.demold, this.bench.live), this.next(rerender));
+      case 'shell': return h('div', null, shellPanel(this.fillCtx(rerender), this.shellUi), this.next(rerender));
+      case 'paint': return h('div', null, paintPanel(this.paintCtx(rerender), this.paintUi), this.next(rerender));
+      case 'adorn': return h('div', null, adornPanel(this.paintCtx(rerender), this.adornUi), this.next(rerender));
       case 'finish': {
         const name = h('input', { class: 'name', maxLength: 24, value: r.name, 'aria-label': '名字', oninput: (e: Event) => { r.name = (e.target as HTMLInputElement).value.replace(/[<>]/g, '') || '我的捏捏'; } });
         return h('div', null,
           h('p', { class: 'lead' }, '给它起个名字吧。'),
+          (r.filler.cure ?? 1) < 1 ? h('p', { class: 'small warn' }, `内芯只固化了 ${Math.round(r.filler.cure! * 100)}%，会偏软偏黏。喜欢就这样，不喜欢就 `, h('button', { class: 'chip', onclick: () => { this.moldCtx(rerender).edit((q) => { delete q.filler.cure; }, 0); rerender(); } }, '固化好')) : null,
           name,
+          h('details', { class: 'mixer' }, h('summary', null, '这个捏捏的声音'),
+            ...([['pitch', '音高', '往左低沉，往右清亮'], ['bright', '清脆', '往左圆润发闷，往右干脆'], ['room', '回声', '往左贴着耳朵，往右像在小房间里']] as const).map(([k, label, tip]) => slider(label, r.audio[k], (v) => this.moldCtx(rerender).edit((q) => { q.audio[k] = v; }, 60), tip)),
+            h('p', { class: 'small' }, '调完在捏捏上按一下就能听到，或者：'),
+            h('button', { class: 'chip', onclick: () => void this.app.labPress().then((o) => { if (!('result' in o) && o.why === 'miss') this.toast('没有按到捏捏'); }) }, '帮我按一下')),
           h('div', { class: 'col' },
             h('button', { class: 'btn primary', onclick: async () => { await this.saveCurrent(); } }, '保存到收藏'),
             h('button', { class: 'btn', onclick: () => { void setMeta('last', r); this.go('#/play'); } }, '开始捏'),
@@ -388,6 +509,7 @@ export class UI {
     this.recipe = sanitize(JSON.parse(s) as Recipe);
     this.lastState = JSON.stringify(this.recipe);
     this.undoBar?.();
+    this.bench.opened(this.diyStep);
     rerender();
     this.preview(true);
     this.toast(dir < 0 ? '已撤销' : '已重做');
@@ -411,44 +533,26 @@ export class UI {
       const f = (e.target as HTMLInputElement).files?.[0];
       if (!f) return;
       try {
-        if (f.size > 4e6) throw new Error('文件太大');
+        if (f.size > 4e7) throw new Error('文件太大');
         const list = importJSON(await f.text());
-        for (const r of list) await saveToy(r);
+        for (const r of list) try { await saveToy(r); } catch { throw new Error(NO_ROOM); }
         this.toast(`导入了 ${list.length} 个捏捏`);
         void fill();
       } catch (err) { this.toast('导入失败：' + String((err as Error).message ?? err).slice(0, 40)); }
     } }) as HTMLInputElement;
     const fill = async () => {
       const toys = await listToys();
-      grid.replaceChildren(...(toys.length ? toys.map((t) => this.card(t, fill)) : [h('p', { class: 'empty' }, '收藏还是空的。去 DIY 工作台做一个，或在游玩时点「收藏」。')]));
+      grid.replaceChildren(...(toys.length ? toys.map((t) => toyCard(t, this.gallery, fill)) : [h('p', { class: 'empty' }, '收藏还是空的。去 DIY 工作台做一个，从示范配方里挑一个，或在游玩时点「收藏」。')]));
       return toys;
     };
-    this.root.append(h('section', { class: 'page' },
-      h('header', { class: 'topbar' },
-        h('button', { class: 'icon-btn', 'aria-label': '返回首页', onclick: () => this.go('#/home') }, '‹'),
-        h('div', { class: 'title' }, '我的收藏'),
-        h('span')),
+    this.root.append(h('section', { class: 'page' }, this.bar('我的收藏'),
       h('div', { class: 'row tools' },
+        h('button', { class: 'btn', onclick: () => this.roll() }, '随机做一个'),
         h('button', { class: 'btn', onclick: () => file.click() }, '导入 JSON'),
         h('button', { class: 'btn', onclick: async () => { const toys = await listToys(); download('crackle-collection.json', exportJSON(toys.map((t) => t.recipe))); } }, '全部导出'),
         file),
       grid));
     await fill();
-  }
-
-  private card(t: SavedToy, refill: () => Promise<unknown>): HTMLElement {
-    const r = t.recipe;
-    return h('article', { class: 'card' },
-      t.thumb ? h('img', { src: t.thumb, alt: r.name }) : h('div', { class: 'swatch', style: `--c1:${outerShell(r)?.color ?? r.filler.color};--c2:${r.filler.color}` }),
-      h('h3', null, r.name),
-      h('p', null, `${r.mold === 'custom' ? '自定义模具' : getMold(r.mold).name} · ${FILLERS[r.filler.type].name}${r.fillings.length ? ` · ${[...new Set(r.fillings.map((c) => FILLINGS[c.type].name))].join('、')}夹心` : ''} · ${shellSummary(r)}`),
-      h('div', { class: 'row' },
-        h('button', { class: 'chip', onclick: () => { this.recipe = cloneRecipe(r); void setMeta('last', r); this.go('#/play'); } }, '玩'),
-        h('button', { class: 'chip', onclick: () => { this.recipe = cloneRecipe(r); this.diyStep = 'filler'; void setMeta('draft', { recipe: r, step: 'filler' }).then(() => this.go('#/diy')); } }, '编辑'),
-        h('button', { class: 'chip', onclick: async () => { await duplicateToy(t); void refill(); } }, '复制'),
-        h('button', { class: 'chip', onclick: () => download(`${r.name}.json`, exportJSON([r])) }, '导出'),
-        h('button', { class: 'chip', onclick: () => void this.copy(shareLink(r)) }, '分享'),
-        h('button', { class: 'chip danger', onclick: async () => { if (confirm(`删除「${r.name}」？此操作无法撤销。`)) { await deleteToy(t.id); void refill(); } } }, '删除')));
   }
 
   // --- Material lab --------------------------------------------------------------------------------
@@ -513,9 +617,12 @@ export class UI {
       h('p', { class: 'small' }, '画质只改变渲染分辨率、阴影和物理子步数，不会关掉软体、裂纹或碎片物理。'),
       toggleRow('显示帧率与物理耗时', this.settings.showFps, (v) => { this.settings.showFps = v; save(); }),
       h('h3', null, '声音'),
-      slider('音量', a.settings.volume, (v) => { a.setVolume(v); localStorage.setItem('crackle.volume', String(v)); }),
+      slider('主音量', a.settings.volume, (v) => { a.setVolume(v); localStorage.setItem('crackle.volume', String(v)); }),
       slider('音色', a.settings.tone, (v) => { a.setTone(v); localStorage.setItem('crackle.tone', String(v)); }, '往左更柔和、更闷，往右更清脆、更亮'),
       h('p', { class: 'small' }, '音色：往左更柔和，往右更清脆。觉得刺耳就往左拉。'),
+      h('details', { class: 'mixer' }, h('summary', null, '分开调每种声音'),
+        ...CHANNELS.map(([c, name, tip]) => h('div', null, slider(name, a.settings.mix[c], (v) => { a.setMix({ [c]: v }); localStorage.setItem('crackle.mix', JSON.stringify(a.settings.mix)); }), h('p', { class: 'small' }, tip))),
+        h('button', { class: 'chip', onclick: () => { a.setMix({ ...DEFAULT_MIX }); localStorage.removeItem('crackle.mix'); this.show('settings'); } }, '恢复默认')),
       toggleRow('静音', a.settings.muted, (v) => { a.setVolume(a.settings.volume, v); localStorage.setItem('crackle.muted', v ? '1' : '0'); }),
       toggleRow('使用真实录音颗粒（CC0）', a.settings.samples, (v) => { a.settings.samples = v; localStorage.setItem('crackle.samples', v ? '1' : '0'); }),
       toggleRow('碎裂时手机震动', this.settings.haptics, (v) => { this.settings.haptics = v; save(); }),
@@ -525,16 +632,5 @@ export class UI {
   }
 }
 
+const NO_ROOM = '存不下了：这个浏览器给的空间已经用完';
 function sanitize(r: Recipe): Recipe { return sanitizeRecipe(r, MOLD_IDS); }
-
-
-
-
-
-
-/** "糖壳" / "糖壳 + 巧克力壳（2 层）" / "无壳". */
-function shellSummary(r: Recipe): string {
-  if (!r.shells.length) return '无壳';
-  const names = r.shells.map((s) => SHELLS[s.type].name);
-  return names.length === 1 ? names[0] : `${names.join(' + ')}（${names.length} 层）`;
-}

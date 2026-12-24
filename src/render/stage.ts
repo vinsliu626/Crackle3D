@@ -46,6 +46,7 @@ export class Stage {
     r.shadowMap.enabled = true;
     r.shadowMap.type = THREE.PCFShadowMap;
     r.setClearColor(0x000000, 0);
+    r.localClippingEnabled = true; // the cross-section
 
     const pm = new THREE.PMREMGenerator(r);
     this.scene.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -118,6 +119,10 @@ export class Stage {
     this.orbitGoal.pitch = Math.min(1.25, Math.max(0.08, this.orbitGoal.pitch + dPitch));
   }
   zoom(f: number): void { this.orbitGoal.dist = Math.min(10, Math.max(3, this.orbitGoal.dist * f)); }
+  /** Turns the view to a height and distance, keeping the side it is seen from. */
+  goTo(pitch: number, dist: number): void { this.orbitGoal.pitch = pitch; this.orbitGoal.dist = dist; }
+  /** Puts the toy (and its shadow) away, or back on the mat. */
+  toyShown(on: boolean): void { this.root.visible = on; this.blob.visible = on; }
   resetView(): void { this.orbitGoal = { yaw: 0, pitch: 0.5, dist: 6.4 }; }
 
   /** Eases the camera toward its goal and follows the toy's centre gently. */

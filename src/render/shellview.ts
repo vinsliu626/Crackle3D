@@ -4,8 +4,19 @@
 import * as THREE from 'three';
 import type { LayerView, ToyState } from '../physics/toystate';
 import { getMold } from '../geometry/molds';
+import { hexRGB } from '../physics/materials';
 import { applySSS } from './sss';
+import type { PaintVolume } from './paint';
 import { shellPattern, lin, RGB } from './patterns';
+
+export interface ShellViewOptions {
+  /** Paint on this layer. */
+  paint?: PaintVolume;
+  /** Cross-section plane. */
+  clip?: THREE.Plane[];
+  /** See-through toy: coats are drawn as glass. */
+  ghost?: boolean;
+}
 
 export class ShellLayerView {
   readonly meshes: THREE.Mesh[] = [];
@@ -19,20 +30,22 @@ export class ShellLayerView {
   private wallPos!: Float32Array; private wallN!: Float32Array;
   private tileDamage!: Float32Array;
   private frame = 0;
+  private readonly atts: THREE.BufferAttribute[] = [];
 
-  constructor(private readonly w: ToyState, readonly L: LayerView, outermost: boolean) {
+  constructor(private readonly w: ToyState, readonly L: LayerView, outermost: boolean, private readonly opts: ShellViewOptions = {}) {
     this.build(outermost);
   }
 
   private build(outermost: boolean): void {
-    const w = this.w, L = this.L, A = L.asset, T = A.tiles, sh = L.shell, r = w.recipe;
-    const nv = A.surface.positions.length / 3;
+    // The tile network refers to the surface as it was made, also when the toy has been cut since.
+    const w = this.w, L = this.L, A = L.asset, T = A.tiles, sh = L.shell, r = w.recipe, F = w.made.surface;
+    const nv = F.positions.length / 3;
     const cc = sh.copyCount;
     // (tile, visual vertex) -> copy
     const copyOf = new Map<number, number>();
     this.copyTile = new Int32Array(cc);
     for (let t = 0; t < T.count; t++) for (let k = T.vertStart[t]; k < T.vertStart[t + 1]; k++) { copyOf.set(t * nv + T.verts[k], k); this.copyTile[k] = t; }
-    const I = A.surface.indices;
+    const I = F.indices;
     const idx: number[] = [];
     for (let t = 0; t < T.count; t++) for (let k = T.triStart[t]; k < T.triStart[t + 1]; k++) {
       const tri = T.tris[k];
@@ -43,7 +56,7 @@ export class ShellLayerView {
     // cracks), then a faint per-tile variation.
     const mold = getMold(r.mold);
     const pattern = outermost ? (r.decor.pattern !== 'none' ? r.decor.pattern : r.mold === 'custom' ? 'none' : mold.pattern) : 'none';
-    const SP = A.surface.positions, SN = A.surface.normals;
+    const SP = F.positions, SN = F.normals;
     this.copyColor = new Float32Array(cc * 3);
     this.baseCopyColor = new Float32Array(cc * 3);
     for (let t = 0; t < T.count; t++) {
@@ -57,13 +70,35 @@ export class ShellLayerView {
       }
     }
     this.copyColor.set(this.baseCopyColor);
-    const sb = L.mat.base;
-    const sm = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: L.mat.roughness, clearcoat: L.mat.clearcoat, clearcoatRoughness: 0.06, ior: 1.5, specularIntensity: 0.9 });
-    // Candy glass (caramel, wax, ice, crystal) is see-through, more so when thin: what is below shows through.
-    const thick = r.shells[L.index]?.sliders.thickness ?? 0.5;
-    const see = Math.min(0.5, Math.max(0, (L.mat.translucency - 0.25) * 1.3)) * (1 - 0.45 * thick);
-    if (see > 0.01) { sm.transparent = true; sm.opacity = 1 - see; }
-    applySSS(sm, { amount: 0.15 + sb.translucency * 0.6, tint: new THREE.Color(1, 0.86, 0.8), wrap: 0.25, squash: 0 }, false);
+    // A coat can be made of several materials and thicknesses (brush, spray, spatula): how it shines and how far one
+    // sees through it goes with the tile. Candy glass (caramel, wax, ice, crystal) is see-through, more so when thin.
+    const layer = r.shells[L.index], own = layer ? hexRGB(layer.color) : null, fin = new Float32Array(cc * 4), made = new Float32Array(cc * 3), madeN = SP;
+    let coat = 0, clear = false;
+    for (const m of sh.mats) coat = Math.max(coat, m.clearcoat);
+    for (let t = 0; t < T.count; t++) {
+      const m = sh.mats[sh.tileMat[t]] ?? L.mat, thick = Math.min(1.2, Math.max(0, (sh.thick[t] - 0.016) / 0.05));
+      const see = (Math.min(0.5, Math.max(0, (m.translucency - 0.25) * 1.3)) + 0.35 * Math.min(1, Math.max(0, (m.translucency - 0.7) * 6))) * (1 - 0.45 * thick), a = this.opts.ghost ? 0.3 : 1 - see;
+      if (a < 0.99) clear = true;
+      // Brushed-on colour and other materials keep their own colour; the layer's colour mode is for the rest.
+      const plain = own && sh.tileMat[t] === 0 && [0, 1, 2].every((j) => Math.abs(sh.color[t * 3 + j] - own[j]) < 0.01) ? 1 : 0;
+      for (let k = T.vertStart[t]; k < T.vertStart[t + 1]; k++) {
+        fin[k * 4] = m.roughness; fin[k * 4 + 1] = coat > 0 ? m.clearcoat / coat : 0; fin[k * 4 + 2] = a; fin[k * 4 + 3] = plain;
+        for (let j = 0; j < 3; j++) made[k * 3 + j] = madeN[T.verts[k] * 3 + j];
+      }
+    }
+    const sb = L.mat.base, mode = layer?.mode ?? 'solid';
+    const sm = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: L.mat.roughness, clearcoat: coat, clearcoatRoughness: 0.06, ior: 1.5, specularIntensity: 0.9 });
+    if (clear) sm.transparent = true;
+    if (this.opts.ghost) sm.depthWrite = false;
+    if (this.opts.clip) sm.clippingPlanes = this.opts.clip;
+    const pv = this.opts.paint;
+    applySSS(sm, { amount: 0.15 + sb.translucency * 0.6, tint: new THREE.Color(1, 0.86, 0.8), wrap: 0.25, squash: 0 }, false, {
+      bounds: A.bounds, fin: true,
+      ...(mode !== 'solid' ? { mode: { mode, c1: new THREE.Color().setRGB(...lin(hexRGB(layer!.color))), c2: new THREE.Color().setRGB(...lin(hexRGB(layer!.color2))) } } : {}),
+      ...(pv ? { paint: { color: pv.texC, finish: pv.texF, min: pv.min, size: pv.size } } : {}),
+    });
+    const finA = new THREE.BufferAttribute(fin, 4), madeA = new THREE.BufferAttribute(made, 3);
+    this.atts.push(finA, madeA);
 
     const colorAttr = new THREE.BufferAttribute(this.copyColor, 3).setUsage(THREE.DynamicDrawUsage);
     const index = new THREE.BufferAttribute(new Uint32Array(idx), 1);
@@ -71,6 +106,7 @@ export class ShellLayerView {
     gt.setAttribute('position', new THREE.BufferAttribute(L.top, 3).setUsage(THREE.DynamicDrawUsage));
     gt.setAttribute('normal', new THREE.BufferAttribute(L.N, 3).setUsage(THREE.DynamicDrawUsage));
     gt.setAttribute('color', colorAttr);
+    gt.setAttribute('aFin', finA); gt.setAttribute('aMade', madeA);
     gt.setIndex(index);
     this.top = new THREE.Mesh(gt, sm);
     const gb = new THREE.BufferGeometry();
@@ -79,7 +115,8 @@ export class ShellLayerView {
     gb.setAttribute('color', colorAttr);
     gb.setIndex(index);
     const bm = sm.clone();
-    bm.transparent = false; bm.opacity = 1;
+    bm.transparent = !!this.opts.ghost; bm.opacity = this.opts.ghost ? 0.18 : 1;
+    if (this.opts.clip) bm.clippingPlanes = this.opts.clip;
     bm.side = THREE.BackSide; bm.clearcoat = 0; bm.roughness = Math.min(1, L.mat.roughness + 0.3);
     applySSS(bm, { amount: 0.2, tint: new THREE.Color(1, 0.9, 0.85), wrap: 0.3, squash: 0 }, false);
     this.bot = new THREE.Mesh(gb, bm);
@@ -106,6 +143,8 @@ export class ShellLayerView {
     gw.setAttribute('color', new THREE.BufferAttribute(wallCol, 3));
     gw.setIndex(new THREE.BufferAttribute(widx, 1));
     this.wallMat = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.45, clearcoat: 0.3, side: THREE.DoubleSide });
+    if (this.opts.ghost) { this.wallMat.transparent = true; this.wallMat.opacity = 0.35; }
+    if (this.opts.clip) this.wallMat.clippingPlanes = this.opts.clip;
     applySSS(this.wallMat, { amount: 0.5, tint: new THREE.Color(1, 0.95, 0.9), wrap: 0.5, squash: 0 }, false);
     this.walls = new THREE.Mesh(gw, this.wallMat);
     this.tileDamage = new Float32Array(T.count);
@@ -180,7 +219,7 @@ export class ShellLayerView {
       d = Math.min(1, d);
       if (Math.abs(d - td[t]) < 0.02) continue;
       td[t] = d; changed = true;
-      const k = d * this.L.mat.base.whiten;
+      const k = d * (sh.mats[sh.tileMat[t]] ?? this.L.mat).base.whiten;
       for (let c = T.vertStart[t]; c < T.vertStart[t + 1]; c++) for (let j = 0; j < 3; j++) this.copyColor[c * 3 + j] = this.baseCopyColor[c * 3 + j] * (1 - k) + k;
     }
     if (changed) this.top.geometry.getAttribute('color').needsUpdate = true;

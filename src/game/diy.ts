@@ -2,9 +2,9 @@
 import { getMold } from '../geometry/molds';
 import { Recipe, cloneRecipe, defaultMoldEdit, defaultShell, outerShell } from './recipe';
 
-export const DIY_STEPS = ['mold', 'filler', 'filling', 'decor', 'demold', 'shell', 'finish'] as const;
+export const DIY_STEPS = ['mold', 'filler', 'mix', 'filling', 'decor', 'demold', 'shell', 'paint', 'adorn', 'finish'] as const;
 export type DiyStep = (typeof DIY_STEPS)[number];
-export const DIY_NAMES: Record<DiyStep, string> = { mold: '选模具', filler: '调填充', filling: '包夹心', decor: '加装饰', demold: '脱模', shell: '裹脆壳', finish: '完成' };
+export const DIY_NAMES: Record<DiyStep, string> = { mold: '选模具', filler: '调填充', mix: '搅拌倒模', filling: '包夹心', decor: '加颗粒', demold: '脱模', shell: '裹脆壳', paint: '涂颜色', adorn: '贴装饰', finish: '完成' };
 
 /** Seeds colours, materials and decor from a mold; keeps the player's slider tuning. */
 export function applyMold(r: Recipe, moldId: string): Recipe {
@@ -41,10 +41,21 @@ export function applyMold(r: Recipe, moldId: string): Recipe {
   return out;
 }
 
-/** Before demolding the toy is only filler (in the mold); the shell is added at the shell step. */
-export function previewRecipe(r: Recipe, step: DiyStep): Recipe {
-  if (DIY_STEPS.indexOf(step) >= DIY_STEPS.indexOf('shell')) return r;
+/**
+ * Before demolding the toy is only filler (in the mold); the shell is added at the shell step. `layers`: show only this
+ * many coats, to work on an inner one.
+ */
+export function previewRecipe(r: Recipe, step: DiyStep, layers = Infinity): Recipe {
+  if (DIY_STEPS.indexOf(step) >= DIY_STEPS.indexOf('shell') && r.shells.length <= layers) return r;
   const p = cloneRecipe(r);
-  p.shells = [];
+  p.shells = DIY_STEPS.indexOf(step) >= DIY_STEPS.indexOf('shell') ? p.shells.slice(0, layers) : [];
+  // What goes on the outside is not there yet either.
+  p.paint = p.paint.filter((d) => d.layer < p.shells.length);
+  if (!p.shells.length) p.decor.placed = p.decor.placed.filter((q) => q.nx === undefined);
   return p;
+}
+
+/** Everything about a recipe that the solver or the mesh depends on. Two recipes with the same key can share a toy. */
+export function toyKey(r: Recipe): string {
+  return JSON.stringify({ ...r, id: '', name: '', created: 0, updated: 0, audio: 0, paint: 0, decor: { ...r.decor, placed: r.decor.placed.filter((q) => q.nx === undefined) } });
 }

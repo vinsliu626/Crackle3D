@@ -191,6 +191,60 @@ export function chip(sr: number, t: FractureTone, soft: boolean, rand: Rand): Fl
   return finish(out, sr, soft ? 900 : t.cut, 0.9);
 }
 
+/** Thickness of what is poured or stirred, from water to dough, as a wet tone. */
+export type Flow = 'thin' | 'mid' | 'thick';
+export const FLOW: Record<Flow, WetTone> = { thin: wet(340, 1350, 0.85, 0.25, 2500), mid: wet(190, 720, 1.6, 0.55, 1700), thick: wet(110, 400, 2.6, 0.95, 1100) };
+
+/** Pouring: the strand drags air under, pocket after pocket, in an uneven gurgle; thick stuff folds and slaps instead. */
+export function pourGrain(sr: number, t: WetTone, seconds: number, rand: Rand): Float32Array { return squelch(sr, { ...t, smack: t.smack * 0.7 }, seconds, rand); }
+
+/** A drop falling into the bowl: a small soft knock, then the one bubble it closes over. */
+export function drip(sr: number, t: WetTone, rand: Rand): Float32Array {
+  const out = new Float32Array(Math.ceil(0.16 * sr)), f = lerpLog(t.lo, t.hi, 0.45 + 0.3 * rand());
+  rupture(out, sr, 0.001, 0.5, 260 + 90 * rand(), 0.9, 0.0035, 0, rand);
+  rupture(out, sr, 0.018 + 0.014 * rand(), 1, f, 3.2 / t.damp + 1, 0.0016, 0, rand);
+  if (rand() < 0.5) rupture(out, sr, 0.05 + 0.03 * rand(), 0.35, f * 1.25, 2.4 / t.damp + 0.8, 0.0012, 0, rand);
+  return finish(out, sr, t.cut, 0.9, 60);
+}
+
+/** Something drawn over a surface: what it brushes with, how gritty that is, and where it is heard. */
+export interface SwishTone { lo: number; hi: number; grit: number; rate: number; cut: number }
+export type Swish = 'bristle' | 'spray' | 'powder' | 'blade' | 'cloth';
+export const SWISH: Record<Swish, SwishTone> = {
+  // Many fine hairs; a mist hitting the shell; dry dust between two faces; a knife through the core; a pad.
+  bristle: { lo: 420, hi: 1900, grit: 0.35, rate: 260, cut: 2300 }, spray: { lo: 500, hi: 2400, grit: 0.22, rate: 420, cut: 2700 },
+  powder: { lo: 650, hi: 2900, grit: 0.95, rate: 330, cut: 3300 }, blade: { lo: 300, hi: 1500, grit: 0.6, rate: 120, cut: 2100 }, cloth: { lo: 180, hi: 800, grit: 0.12, rate: 60, cut: 1100 },
+};
+/** Band noise whose loudness wavers with the hand, with the fine catches of hairs, dust or fibres in it. */
+export function swish(sr: number, t: SwishTone, seconds: number, rand: Rand): Float32Array {
+  const out = new Float32Array(Math.ceil((seconds + 0.02) * sr));
+  const kh = 1 - Math.exp((-2 * Math.PI * t.hi) / sr), kl = 1 - Math.exp((-2 * Math.PI * t.lo) / sr);
+  let a = 0, b = 0, env = 0.5, goal = 0.7;
+  const bow = (u: number) => Math.sin(Math.PI * Math.min(1, Math.max(0, u)) ** 0.8);
+  for (let i = 0; i < out.length; i++) {
+    if (i % 512 === 0) goal = 0.35 + 0.65 * rand();
+    env += (goal - env) * 0.0022;
+    a += kh * (rand() * 2 - 1 - a); b += kl * (a - b);
+    out[i] = (a - b) * env * bow(i / (seconds * sr)) * (1 - 0.5 * t.grit);
+  }
+  for (let at = 0.004; at < seconds; at += (0.2 - Math.log(Math.max(1e-3, rand())) * 0.8) / t.rate) {
+    const f = lerpLog(t.lo * 1.4, t.hi * 1.2, rand());
+    rupture(out, sr, at, t.grit * powerLaw(rand, 0.14) * bow(at / seconds) * 0.9, f, 1.2, 0.0009 * Math.pow(900 / f, 0.5), 0.2, rand);
+  }
+  return finish(out, sr, t.cut, 0.9, Math.min(220, t.lo * 0.6));
+}
+
+/** A half of the mold letting go: skin peeling off in a rush, then the suck and smack of air filling the gap. */
+export function demoldPop(sr: number, t: WetTone, rand: Rand): Float32Array {
+  const out = new Float32Array(Math.ceil(0.34 * sr)), peel = 0.09 + 0.05 * rand();
+  for (let at = 0.002; at < peel; at += 0.002 + 0.008 * rand() * (1 - at / peel)) rupture(out, sr, at, 0.12 + 0.3 * (at / peel) * rand(), 260 + 700 * rand(), 1.3, 0.0014, 0.1, rand);
+  rupture(out, sr, peel, 1, 95 + 25 * rand(), 0.9, 0.008, 0, rand);
+  rupture(out, sr, peel, 0.7, 240 + 80 * rand(), 1, 0.0035, 0.1, rand);
+  const s = squelch(sr, t, 0.13, rand), o = Math.round((peel + 0.01) * sr);
+  for (let i = 0; i < s.length && o + i < out.length; i++) out[o + i] += 0.12 * s[i];
+  return finish(out, sr, Math.max(1500, t.cut), 0.9, 45);
+}
+
 /** Strength of a sound in bands and its centre of gravity (tests, the sound check tool). */
 export function spectrum(x: Float32Array, sr: number): { centroid: number; share: (lo: number, hi: number) => number; tonality: number } {
   let n = 256; while (n < x.length && n < 32768) n *= 2;

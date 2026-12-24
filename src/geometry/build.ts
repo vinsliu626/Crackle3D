@@ -35,6 +35,8 @@ export interface BodyAsset extends TileLayer {
   tetDepth: Float32Array;
   /** Tet across each face (face k is opposite vertex k), -1 on the boundary. */
   tetNbr: Int32Array;
+  /** For a face a cut opened (tet * 4 + face): the face it was joined to, else -1. Only a cut toy has it. */
+  cutTwin?: Int32Array;
   bounds: Bounds;
   buildMs: number;
 }

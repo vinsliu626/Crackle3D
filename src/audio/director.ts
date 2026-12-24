@@ -3,10 +3,22 @@
 // materials of the current toy; nothing is triggered by timers or animation.
 import type { PhysEvent } from '../physics/events';
 import type { ShellVoice, FillerVoice, FillingVoice } from '../physics/materials';
+import { DECOR, type DecorVoice } from '../game/decorkinds';
+import { DECOR_KINDS } from '../game/recipe';
 export type { ShellVoice, FillerVoice };
+/** What a voice belongs to: each has its own volume. */
+export type Channel = 'crunch' | 'soft' | 'fill' | 'tool' | 'craft' | 'room';
 export type VoiceKind = 'crack' | 'crackle' | 'break' | 'peel' | 'tink' | 'thud' | 'tap' | 'puff' | 'pop' | 'tack' | 'squish' | 'fwump'
   // Fillings: a sac giving way, filling pushed out, drops landing, dry pieces, escaping air, the core tearing.
-  | 'burst' | 'ooze' | 'splat' | 'rattle' | 'hiss' | 'rip';
+  | 'burst' | 'ooze' | 'splat' | 'rattle' | 'hiss' | 'rip'
+  // Tools and decorations: a blade, a point, scraping, dust, something loose landing or coming unstuck, a mold opening.
+  | 'slice' | 'stab' | 'scrape' | 'dust' | 'knock' | 'unstick' | 'demold';
+export const CHANNEL: Record<VoiceKind, Channel> = {
+  crack: 'crunch', crackle: 'crunch', break: 'crunch', peel: 'crunch', tink: 'crunch', thud: 'crunch', dust: 'crunch',
+  puff: 'soft', pop: 'soft', tack: 'soft', squish: 'soft', fwump: 'soft', rip: 'soft',
+  burst: 'fill', ooze: 'fill', splat: 'fill', rattle: 'fill', hiss: 'fill',
+  tap: 'tool', slice: 'tool', stab: 'tool', scrape: 'tool', knock: 'tool', unstick: 'tool', demold: 'craft',
+};
 
 export interface LayerVoice { shell: ShellVoice; hardness: number; thickness: number }
 
@@ -32,6 +44,8 @@ export interface VoicePlan {
   variant: number;  // 0..1, picks a grain
   /** Material that sounds: the shell layer or filling the event came from (default: the outermost layer / first filling). */
   voice?: ShellVoice | FillingVoice;
+  /** Surface the tool worked on (2 = shell) and what a decoration is made of. */
+  surface?: number; decor?: DecorVoice;
 }
 
 /** Per-material voicing. Pitch is a multiplier on the recorded or synthesized base. */
@@ -71,7 +85,7 @@ export const FILLING_TONE: Record<FillingVoice, { pitch: number; bright: number;
 };
 
 /** Voices allowed per second per category (token buckets) and a hard cap per physics frame. */
-export const BUDGET = { crack: 18, break: 8, impact: 14, pop: 12, soft: 14, flow: 10, perFrame: 6 };
+export const BUDGET = { crack: 18, break: 8, impact: 14, pop: 12, soft: 14, flow: 10, tool: 12, perFrame: 6 };
 
 /**
  * Lets a voice through when the last one of its kind has had room to be heard, or when it is clearly louder than what
@@ -82,19 +96,20 @@ class Gate {
   private next = -1; private level = 0; private at = 0;
   open(time: number, gain: number, gap: number): boolean {
     if (time < this.at) { this.next = -1; this.level = 0; } // a new toy: its clock starts again
-    const ringing = this.level * Math.exp(-(time - this.at) / 0.09);
+    // Not only the fading ring counts but also how loud it was: events of one strength wait for the irregular gap.
+    const ringing = this.level * Math.max(0.7, Math.exp(-(time - this.at) / 0.09));
     if (time < this.next && gain < ringing * 1.7 + 0.02) return false;
     this.next = time + gap; this.level = gain; this.at = time;
     return true;
   }
 }
 
-type Cat = 'crack' | 'break' | 'impact' | 'pop' | 'soft' | 'flow';
+type Cat = 'crack' | 'break' | 'impact' | 'pop' | 'soft' | 'flow' | 'tool';
 
 export class Director {
-  private tokens: Record<Cat, number> = { crack: BUDGET.crack, break: BUDGET.break, impact: BUDGET.impact, pop: BUDGET.pop, soft: BUDGET.soft, flow: BUDGET.flow };
+  private tokens: Record<Cat, number> = { crack: BUDGET.crack, break: BUDGET.break, impact: BUDGET.impact, pop: BUDGET.pop, soft: BUDGET.soft, flow: BUDGET.flow, tool: BUDGET.tool };
   private last = 0;
-  private readonly crackGate = new Gate(); private readonly breakGate = new Gate(); private readonly impactGate = new Gate(); private readonly flowGate = new Gate();
+  private readonly crackGate = new Gate(); private readonly breakGate = new Gate(); private readonly impactGate = new Gate(); private readonly flowGate = new Gate(); private readonly toolGate = new Gate(); private readonly dustGate = new Gate(); private readonly decorGate = new Gate();
   /** Cracks that have not been heard yet: their energy goes into the next crack voice instead of being lost. */
   private readonly pool = { e: 0, n: 0 };
   /** Lifetime counters (tests, lab readout). */
@@ -118,7 +133,7 @@ export class Director {
     const fl = FILLER_TONE[ctx.filler];
     // Tone of the shell layer an event came from (event.mat), falling back to the outermost layer.
     const outer: LayerVoice = { shell: ctx.shell, hardness: ctx.hardness, thickness: ctx.thickness };
-    const layerOf = (e: PhysEvent) => (e.surface === 2 && ctx.layers?.[e.mat]) || outer;
+    const layerOf = (e: PhysEvent) => (e.surface === 2 && (ctx.layers?.[e.mat] ?? ctx.layers?.[e.mat % 4])) || outer;
     const toneOf = (L: LayerVoice) => SHELL_TONE[L.shell] ?? SHELL_TONE.sugar;
     const pitchOf = (L: LayerVoice) => toneOf(L).pitch * (0.85 + 0.3 * L.hardness) * (1.15 - 0.3 * L.thickness);
     let sh = toneOf(outer), shellPitch = pitchOf(outer), thick = outer.thickness, hard = outer.hardness, vo: ShellVoice = outer.shell;
@@ -213,6 +228,37 @@ export class Director {
         }
         case 'CoreTear':
           if (this.take('soft')) out.push({ kind: 'rip', gain: 0.18 + 0.4 * e.energy, rate: jitter(), pan, bright: 0.35, dur: 0.2, delay: rand() * 0.03, variant: rand() });
+          break;
+        // Tools. On a shell the cracks speak for themselves; what is added is the tool's own rub, dull and close.
+        case 'Cut': {
+          const gain = 0.1 + 0.34 * e.energy;
+          if (this.toolGate.open(time, gain, 0.07 + 0.09 * rand()) && this.take('tool')) out.push({ kind: 'slice', surface: e.surface, voice: e.surface === 2 ? vo : undefined, gain, rate: (e.surface === 2 ? 0.8 + 0.25 * hard : 0.75 + 0.25 * fl.pitch) * jitter(), pan, bright: 0.3 + 0.3 * clamp(e.speed / 4, 0, 1), dur: 0, delay: 0, variant: rand() });
+          break;
+        }
+        case 'Pierce':
+          if (this.take('tool')) out.push({ kind: 'stab', surface: e.surface, voice: e.surface === 2 ? vo : undefined, gain: 0.2 + 0.4 * e.energy, rate: (e.surface === 2 ? shellPitch : fl.pitch) * jitter(), pan, bright: 0.4, dur: 0, delay: 0, variant: rand() });
+          break;
+        case 'Scrape': {
+          const gain = (0.08 + 0.32 * e.energy) * (0.5 + 0.5 * clamp(e.speed / 3, 0, 1));
+          if (this.toolGate.open(time, gain, 0.08 + 0.12 * rand()) && this.take('tool')) out.push({ kind: 'scrape', surface: e.surface, voice: e.surface === 2 ? vo : undefined, gain, rate: (0.75 + 0.3 * clamp(e.speed / 5, 0, 1)) * (e.surface === 2 ? 0.85 + 0.3 * hard : fl.pitch) * jitter(), pan, bright: e.surface === 2 ? sh.bright * 0.6 : 0.25, dur: 0, delay: rand() * 0.02, variant: rand() });
+          break;
+        }
+        case 'Powder': {
+          const gain = 0.05 + 0.2 * e.energy;
+          if (this.dustGate.open(time, gain, 0.1 + 0.14 * rand()) && this.take('soft')) out.push({ kind: 'dust', voice: vo, gain, rate: (0.85 + 0.2 * hard) * jitter(), pan, bright: 0.4, dur: 0, delay: 0.01 + rand() * 0.03, variant: rand() });
+          break;
+        }
+        case 'DecorImpact': {
+          const d = DECOR[DECOR_KINDS[e.mat]], gain = clamp((0.05 + 0.5 * e.energy) * (0.5 + 0.5 * d.mass), 0, 0.5);
+          if (this.decorGate.open(time, gain, 0.03 + 0.07 * rand()) && this.take('impact')) out.push({ kind: 'knock', decor: d.voice, surface: e.surface, gain, rate: clamp(Math.sqrt(0.1 / Math.max(0.02, e.size)), 0.7, 1.5) * jitter(), pan, bright: e.surface === 1 ? 0.5 : 0.3, dur: 0, delay: rand() * 0.01, variant: rand() });
+          break;
+        }
+        case 'DecorDetach':
+          if (this.take('tool')) out.push({ kind: 'unstick', decor: DECOR[DECOR_KINDS[e.mat]].voice, gain: 0.16 + 0.3 * e.energy, rate: jitter(), pan, bright: 0.35, dur: 0, delay: 0, variant: rand() });
+          break;
+        case 'Demold':
+          // Twice a toy, never rationed.
+          out.push({ kind: 'demold', gain: 0.45 + 0.4 * e.energy, rate: (1.15 - 0.3 * ctx.soft) * jitter(), pan, bright: 0.3 + 0.3 * fl.wet, dur: 0, delay: 0, variant: rand() });
           break;
         default: break;
       }

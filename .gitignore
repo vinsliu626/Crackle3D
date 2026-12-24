@@ -7,3 +7,4 @@ playwright-report/
 captures/tmp/
 e2e/.out/
 tests/.fluid-log.txt
+e2e/results/film.webm

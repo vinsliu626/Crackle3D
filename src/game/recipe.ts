@@ -4,8 +4,11 @@
 import type { FillerType, ShellType, FillerSliders, ShellSliders, FillingType, FillingSliders, BlendPart } from '../physics/materials';
 import { FILLERS, SHELLS, FILLINGS, FILLER_ADV_KEYS, SHELL_ADV_KEYS } from '../physics/materials';
 
-/** Shell coverage brush dab (also thickens the layer where coats overlap). */
-export interface Stroke { x: number; y: number; z: number; r: number; color: string; amount: number }
+/**
+ * Shell coating brush dab. Plain dabs add coats (overlapping coats thicken the layer). With `th` the brush sets the
+ * thickness there (x the layer's, 0 = wipes the coat off); with `m` it lays that material instead of the layer's own.
+ */
+export interface Stroke { x: number; y: number; z: number; r: number; color: string; amount: number; th?: number; m?: ShellType }
 
 export type PaintTool = 'brush' | 'air' | 'splat' | 'drip' | 'stamp' | 'erase';
 export type Finish = 'matte' | 'gloss' | 'pearl' | 'metal' | 'glow';
@@ -32,6 +35,7 @@ export type PartShape = 'sphere' | 'box' | 'cylinder' | 'capsule' | 'torus' | 'e
 export interface MoldPart { shape: PartShape; op: 'add' | 'sub'; x: number; y: number; z: number; a: number; b: number; c: number; k: number }
 /** A bump (h > 0) or dent (h < 0) sculpted at a surface point. */
 export interface Bump { x: number; y: number; z: number; r: number; h: number }
+export interface MoldCut { nx: number; ny: number; nz: number; d: number }
 export interface MoldEdit {
   /** Stretch along x / y / z (1 = as designed). */
   sx: number; sy: number; sz: number;
@@ -45,6 +49,8 @@ export interface MoldEdit {
   outline: number[];
   /** Mirror sculpting across x = 0. */
   sym: boolean;
+  /** Flat cuts made with the knife: what lies beyond the plane n . p = d is taken off. */
+  cuts: MoldCut[];
   /** Pour level: fraction of the mold height that was filled (1 = full). */
   fill: number;
 }
@@ -73,6 +79,8 @@ export interface ShellLayer {
   coverage: 'full' | 'top' | 'bottom' | 'painted';
   cover: number;
   strokes: Stroke[];
+  /** How well it bonds to the layer below (0..1, 0.5 = as the material does by itself). */
+  glue: number;
 }
 
 export interface Recipe {
@@ -83,7 +91,9 @@ export interface Recipe {
   mold: string;
   moldEdit: MoldEdit;
   /** Base core material (blend = other components and their volume fractions). */
-  filler: { type: FillerType; color: string; color2: string; swirl: number; sliders: FillerSliders; blend: BlendPart[] };
+  filler: { type: FillerType; color: string; color2: string; swirl: number; mode: ColorMode; sliders: FillerSliders; blend: BlendPart[];
+    /** How far it has set (0..1; missing = fully). */
+    cure?: number };
   regions: CoreRegion[];
   fillings: Capsule[];
   /** Shell layers, innermost first. Empty = no shell. */
@@ -99,14 +109,14 @@ export interface Recipe {
 
 export const FILLER_TYPES = Object.keys(FILLERS) as FillerType[];
 export const SHELL_TYPES = Object.keys(SHELLS) as ShellType[];
-export const LIMITS = { shells: 4, fillings: 6, regions: 4, paint: 3000, placed: 300, bumps: 24, parts: 8, outline: 64, strokes: 4000, blend: 3 } as const;
+export const LIMITS = { shells: 4, fillings: 6, regions: 4, paint: 3000, placed: 300, bumps: 24, parts: 8, cuts: 6, outline: 64, strokes: 4000, blend: 3 } as const;
 
 export function newId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
 export function defaultMoldEdit(): MoldEdit {
-  return { sx: 1, sy: 1, sz: 1, round: 0, depth: 0.5, parts: [], bumps: [], outline: [], sym: true, fill: 1 };
+  return { sx: 1, sy: 1, sz: 1, round: 0, depth: 0.5, parts: [], bumps: [], cuts: [], outline: [], sym: true, fill: 1 };
 }
 
 export function defaultShell(type: ShellType = 'sugar', color = '#ff8fa6'): ShellLayer {
@@ -114,7 +124,7 @@ export function defaultShell(type: ShellType = 'sugar', color = '#ff8fa6'): Shel
   return {
     type, color, color2: '#ffffff', mode: type === 'rainbow' ? 'rainbow' : 'solid',
     sliders: { hardness: 0.55, thickness: type === 'sugar' ? 0.45 : b.defaultThickness, brittle: type === 'sugar' ? 0.7 : b.defaultBrittle, tough: type === 'sugar' ? 0.35 : b.defaultTough, adhesion: 0.45 },
-    coverage: 'full', cover: 0.5, strokes: [],
+    coverage: 'full', cover: 0.5, strokes: [], glue: 0.5,
   };
 }
 
@@ -130,9 +140,9 @@ export function defaultRecipe(mold = 'ball'): Recipe {
   const now = Date.now();
   return {
     v: 2, id: newId(), name: '奶糖脆脆球', mold, moldEdit: defaultMoldEdit(),
-    filler: { type: 'foam', color: '#ffe3b8', color2: '#ffc4cf', swirl: 0.35, sliders: { soft: 0.55, elastic: 0.5, viscous: 0.4, rebound: 0.35, density: 0.5 }, blend: [] },
+    filler: { type: 'foam', color: '#ffe3b8', color2: '#ffc4cf', swirl: 0.35, mode: 'solid', sliders: { soft: 0.55, elastic: 0.5, viscous: 0.4, rebound: 0.35, density: 0.5 }, blend: [] },
     regions: [], fillings: [],
-    shells: [{ type: 'sugar', color: '#ff8fa6', color2: '#ffffff', mode: 'solid', sliders: { hardness: 0.55, thickness: 0.45, brittle: 0.7, tough: 0.35, adhesion: 0.45 }, coverage: 'full', cover: 0.5, strokes: [] }],
+    shells: [{ type: 'sugar', color: '#ff8fa6', color2: '#ffffff', mode: 'solid', sliders: { hardness: 0.55, thickness: 0.45, brittle: 0.7, tough: 0.35, adhesion: 0.45 }, coverage: 'full', cover: 0.5, strokes: [], glue: 0.5 }],
     paint: [],
     decor: { glitter: 0.25, stars: 0, beads: 0, bubbles: 0.2, chips: 0, fruit: 0, particleSize: 0.5, face: 'none', pattern: 'none', placed: [] },
     audio: { pitch: 0.5, bright: 0.5, room: 0.3 },
@@ -185,7 +195,8 @@ function blend(v: unknown, main: FillerType): BlendPart[] {
   return out.filter((b) => b.ratio > 0.001);
 }
 function strokes(v: unknown, d: string, max: number): Stroke[] {
-  return arr(v, max).map((k: any) => ({ x: num(k?.x, 0, -3, 3), y: num(k?.y, 0, -1, 4), z: num(k?.z, 0, -3, 3), r: num(k?.r, 0.2, 0.02, 1), color: col(k?.color, d), amount: num(k?.amount, 1, 0, 3) }));
+  return arr(v, max).map((k: any) => ({ x: num(k?.x, 0, -3, 3), y: num(k?.y, 0, -1, 4), z: num(k?.z, 0, -3, 3), r: num(k?.r, 0.2, 0.02, 1), color: col(k?.color, d), amount: num(k?.amount, 1, 0, 3),
+    ...(typeof k?.th === 'number' ? { th: num(k.th, 1, 0, 2.5) } : {}), ...(SHELL_TYPES.includes(k?.m) ? { m: k.m as ShellType } : {}) }));
 }
 function fillingSliders(v: unknown): FillingSliders {
   const s = obj(v), d = defaultFillingSliders();
@@ -202,6 +213,7 @@ function shellLayer(raw: unknown): ShellLayer {
     coverage: pick(s.coverage, ['full', 'top', 'bottom', 'painted'] as const, 'full'),
     cover: num(s.cover, 0.5, 0.05, 0.95),
     strokes: strokes(s.strokes, col(s.color, d.color), LIMITS.strokes),
+    glue: n01(s.glue, 0.5),
   };
 }
 
@@ -236,15 +248,20 @@ export function sanitizeRecipe(raw: unknown, molds: string[]): Recipe {
         a: num(p?.a, 0.4, 0.08, 1.2), b: num(p?.b, 0.4, 0.08, 1.2), c: num(p?.c, 0.4, 0.08, 1.2), k: num(p?.k, 0.12, 0, 0.5),
       })),
       bumps: arr(me.bumps, LIMITS.bumps).map((b: any) => ({ x: num(b?.x, 0, -2, 2), y: num(b?.y, 1, -0.5, 3), z: num(b?.z, 0, -2, 2), r: num(b?.r, 0.25, 0.08, 0.6), h: num(b?.h, 0.1, -0.3, 0.3) })),
+      cuts: arr(me.cuts, LIMITS.cuts).map((c: any) => {
+        const x = num(c?.nx, 0, -1, 1), y = num(c?.ny, 1, -1, 1), z = num(c?.nz, 0, -1, 1), l = Math.hypot(x, y, z);
+        return l > 0.1 ? { nx: x / l, ny: y / l, nz: z / l, d: num(c?.d, 1, -3, 4) } : { nx: 0, ny: 1, nz: 0, d: 4 };
+      }),
       outline: mold === 'custom' ? outline : [],
       sym: me.sym !== false,
       fill: num(me.fill, 1, 0.35, 1),
     },
     filler: {
       type: fType,
-      color: col(f.color, d.filler.color), color2: col(f.color2, d.filler.color2), swirl: n01(f.swirl, d.filler.swirl),
+      color: col(f.color, d.filler.color), color2: col(f.color2, d.filler.color2), swirl: n01(f.swirl, d.filler.swirl), mode: pick(f.mode, COLOR_MODES, 'solid'),
       sliders: fillerSliders(f.sliders, d.filler.sliders),
       blend: blend(f.blend, fType),
+      ...(typeof f.cure === 'number' && n01(f.cure, 1) < 1 ? { cure: n01(f.cure, 1) } : {}),
     },
     regions: arr(r.regions, LIMITS.regions).map((g: any) => {
       const t = pick(g?.type, FILLER_TYPES, 'silicone');

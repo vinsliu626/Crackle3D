@@ -1,10 +1,12 @@
 // DIY step 2: the core. A main material, up to three blended in by volume (the blend is interpolated into one
 // material, see resolveCore), its sliders (basic + advanced), and regions of other materials inside the core (an
 // outer band, a ball, a half). The numbers shown are the resolved solver parameters, so a blend visibly moves them.
-import { h, slider, color, range } from './dom';
+import { h, slider, range } from './dom';
+import { color } from './colorpick';
 import { options, picker, shapes, type Option } from './pictures';
-import { FILLERS, FILLER_ADV_KEYS, resolveCore, type FillerType, type FillerSliders } from '../physics/materials';
-import { FILLER_TYPES, LIMITS, type Recipe, type CoreRegion, type RegionShape } from '../game/recipe';
+import { FILLERS, FILLER_ADV_KEYS, cured, resolveCore, type FillerType, type FillerSliders } from '../physics/materials';
+import { COLOR_MODES } from '../game/choices';
+import { FILLER_TYPES, LIMITS, type ColorMode, type Recipe, type CoreRegion, type RegionShape } from '../game/recipe';
 import type { Bounds } from '../geometry/tetmesh';
 
 export interface CoreCtx {
@@ -38,7 +40,7 @@ export function corePanel(ctx: CoreCtx): HTMLElement {
     h('div', { class: 'row' },
       h('button', { class: 'chip danger', onclick: () => { ctx.edit((q) => { q.filler.blend.splice(i, 1); }, 50); ctx.rerender(); } }, '去掉')),
     range('比例', b.ratio, 0.05, 0.9, (v) => ctx.edit((q) => { setRatio(q, i, v); }, REBUILD), (v) => `${Math.round(v * 100)}%`)));
-  const adv = ctx.advanced ? FILLER_ADV_KEYS.map((k) => slider(FILLER_ADV_LABELS[k][0], f.sliders[k] ?? 0.5, (v) => ctx.edit((q) => { q.filler.sliders[k] = v; }, REBUILD), FILLER_ADV_LABELS[k][1])) : [];
+  const adv = ctx.advanced ? FILLER_ADV_KEYS.filter((k) => k !== 'clarity').map((k) => slider(FILLER_ADV_LABELS[k][0], f.sliders[k] ?? 0.5, (v) => ctx.edit((q) => { q.filler.sliders[k] = v; }, REBUILD), FILLER_ADV_LABELS[k][1])) : [];
   return h('div', null,
     h('p', { class: 'lead' }, '倒进模具的内芯。可以混合几种材料（比例会真正改变刚度、回弹和黏性），也可以在里面放一块别的材料。'),
     options('core', typeOpts(f.type), (id) => { const t = id as FillerType; ctx.edit((q) => { q.filler.type = t; q.filler.blend = q.filler.blend.filter((b) => b.type !== t); }, 50); ctx.rerender(); }),
@@ -55,7 +57,12 @@ export function corePanel(ctx: CoreCtx): HTMLElement {
       ctx.rerender();
     } }, '+ 混入一种材料') : null,
     resolvedTable(r),
-    h('div', { class: 'colors' }, color('主色', f.color, (v) => ctx.edit((q) => { q.filler.color = v; }, REBUILD)), color('混色', f.color2, (v) => ctx.edit((q) => { q.filler.color2 = v; }, REBUILD)), slider('混色纹理', f.swirl, (v) => ctx.edit((q) => { q.filler.swirl = v; }, REBUILD))),
+    h('h3', null, '颜色'),
+    options('mode', COLOR_MODES.map(([id, name]) => ({ id, name, on: f.mode === id })), (id) => { ctx.edit((q) => { q.filler.mode = id as ColorMode; }, 60); ctx.rerender(); }, 'four'),
+    h('div', { class: 'row' }, color('主色', f.color, (v) => ctx.edit((q) => { q.filler.color = v; }, REBUILD)), color('第二种颜色', f.color2, (v) => ctx.edit((q) => { q.filler.color2 = v; }, REBUILD))),
+    slider('搅拌花纹', f.swirl, (v) => ctx.edit((q) => { q.filler.swirl = v; }, REBUILD), '两种颜色没搅匀时的花纹；0 是完全搅匀'),
+    slider('透明度', f.sliders.clarity ?? 0.5, (v) => ctx.edit((q) => { q.filler.sliders.clarity = v; }, REBUILD), '越高越透光'),
+    h('h3', null, '手感'),
     ...FILLER_BASIC.map(([k, label, tip]) => slider(label, f.sliders[k] ?? 0.5, (v) => ctx.edit((q) => { q.filler.sliders[k] = v; }, REBUILD), tip)),
     ...adv,
     h('h3', null, '内芯分区'),
@@ -80,7 +87,7 @@ function setRatio(q: Recipe, i: number, v: number): void {
 
 /** The solver's actual inputs for the base core (after blend and sliders). */
 function resolvedTable(r: Recipe): HTMLElement {
-  const m = resolveCore(r.filler.type, r.filler.sliders, r.filler.blend, r.decor.beads);
+  const m = cured(resolveCore(r.filler.type, r.filler.sliders, r.filler.blend, r.decor.beads), r.filler.cure);
   const rows: [string, string][] = [
     ['剪切刚度', m.mu.toFixed(0)], ['体积刚度', (m.lambda / m.mu).toFixed(1) + '×'], ['阻尼', m.damping.toFixed(1)],
     ['蠕变', m.creep.toFixed(2)], ['回弹速率', m.recover.toFixed(2)], ['塑性', m.plastic.toFixed(2)],

@@ -15,9 +15,10 @@ export class Loop {
   maxStepsPerFrame = 3;
   /**
    * Measured stats for the HUD and the performance report. physMs is filled in by the app (core-side time per
-   * step); mainMs is main-thread work per frame (this tick, plus time spent applying snapshots via extraMs).
+   * step); mainMs is main-thread work per frame (this tick, plus time spent applying snapshots via extraMs); steps
+   * counts every physics step since the page opened, so steps / 60 is the toy's own clock.
    */
-  stats = { fps: 0, frameMs: 0, stepsPerSec: 0, droppedMs: 0, physMs: 0, mainMs: 0 };
+  stats = { fps: 0, frameMs: 0, stepsPerSec: 0, droppedMs: 0, physMs: 0, mainMs: 0, steps: 0 };
   private fpsAcc = 0; private fpsFrames = 0; private fpsSteps = 0;
 
   constructor(private advance: (steps: number) => boolean, private draw: (frameMs: number) => void, private extraMs: () => number = () => 0) {}
@@ -44,7 +45,7 @@ export class Loop {
     const cap = this.maxStepsPerFrame * FIXED_DT;
     if (n > 0 && this.advance(n)) {
       this.acc = a;
-      this.fpsSteps += n;
+      this.fpsSteps += n; this.stats.steps += n;
       if (this.acc >= FIXED_DT) { this.stats.droppedMs += this.acc * 1000; this.acc = 0; }
     } else if (this.acc > cap) {
       // The core is still busy: keep at most one batch worth of time waiting.

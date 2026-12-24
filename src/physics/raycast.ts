@@ -7,6 +7,8 @@
  */
 export function raycastSurface(P: ArrayLike<number>, N: ArrayLike<number>, I: ArrayLike<number>, R: ArrayLike<number>,
   ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, out: Float64Array): number {
+  // A hair wider than the triangle: a ray exactly along an edge must not slip between its two triangles.
+  const E = 1e-7;
   let best = Infinity, bt = -1, bu = 0, bv = 0;
   for (let t = 0; t < I.length; t += 3) {
     const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
@@ -18,10 +20,10 @@ export function raycastSurface(P: ArrayLike<number>, N: ArrayLike<number>, I: Ar
     const inv = 1 / det;
     const sx = ox - P[a], sy = oy - P[a + 1], sz = oz - P[a + 2];
     const u = (sx * px + sy * py + sz * pz) * inv;
-    if (u < 0 || u > 1) continue;
+    if (u < -E || u > 1 + E) continue;
     const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
     const v = (dx * qx + dy * qy + dz * qz) * inv;
-    if (v < 0 || u + v > 1) continue;
+    if (v < -E || u + v > 1 + E) continue;
     const d = (e2x * qx + e2y * qy + e2z * qz) * inv;
     if (d > 0 && d < best) { best = d; bt = t; bu = u; bv = v; }
   }

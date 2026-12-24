@@ -1,11 +1,12 @@
 // Event -> voice mapping. The Web Audio graph itself is exercised in the browser (e2e); here we check
 // that every voice comes from a physics event and that its parameters follow the physics.
 import { describe, expect, it } from 'vitest';
-import { Director, BUDGET, VoiceCtx } from '../src/audio/director';
+import { CHANNEL, Director, BUDGET, VoiceCtx } from '../src/audio/director';
 import type { PhysEvent, PhysEventType } from '../src/physics/events';
 import { asset, recipe, World, FingerTool, _rayTo as rayTo } from './helpers';
 import { AudioEngine, extractRuns } from '../src/audio/engine';
-import { FRACTURE, WET, chip, crunch, skinPop, spectrum, squelch, tear } from '../src/audio/grains';
+import { FLOW, FRACTURE, SWISH, WET, chip, crunch, demoldPop, drip, pourGrain, skinPop, spectrum, squelch, swish, tear } from '../src/audio/grains';
+import { DECOR_KINDS } from '../src/game/recipe';
 
 const CTX: VoiceCtx = { shell: 'sugar', filler: 'foam', hardness: 0.5, thickness: 0.5, wet: 0.2, soft: 0.5 };
 const ev = (type: PhysEventType, p: Partial<PhysEvent> = {}): PhysEvent => ({ type, x: 0, y: 1, z: 0, energy: 0.5, size: 0.1, speed: 2, surface: 1, mat: 0, time: 0, ...p });
@@ -121,6 +122,29 @@ describe('audio director', () => {
   });
 });
 
+describe('tools, decorations and the mold', () => {
+  const one = (e: PhysEvent, c = CTX) => new Director().plan([e], 1, 1, c, pan, seq());
+  it('each kind of event has its own voice, in the channel it belongs to', () => {
+    const kinds = { Cut: ['slice', 'tool'], Pierce: ['stab', 'tool'], Scrape: ['scrape', 'tool'], Powder: ['dust', 'crunch'], DecorImpact: ['knock', 'tool'], DecorDetach: ['unstick', 'tool'], Demold: ['demold', 'craft'] } as const;
+    for (const [type, [kind, ch]] of Object.entries(kinds)) { const p = one(ev(type as PhysEventType)); expect(p.map((q) => q.kind), type).toEqual([kind]); expect(CHANNEL[p[0].kind]).toBe(ch); }
+    expect(CHANNEL.crackle).toBe('crunch'); expect(CHANNEL.squish).toBe('soft'); expect(CHANNEL.burst).toBe('fill');
+  });
+  it('harder is louder, and a tool names the material it is on', () => {
+    for (const t of ['Cut', 'Scrape', 'Powder', 'DecorImpact', 'Demold'] as PhysEventType[]) expect(one(ev(t, { energy: 0.9 }))[0].gain, t).toBeGreaterThan(one(ev(t, { energy: 0.1 }))[0].gain * 1.15);
+    const layers = [{ shell: 'chocolate' as const, hardness: 0.5, thickness: 0.5 }, { shell: 'ice' as const, hardness: 0.5, thickness: 0.5 }];
+    expect(one(ev('Scrape', { surface: 2, mat: 0 }), { ...CTX, layers })[0].voice).toBe('chocolate'); expect(one(ev('Scrape', { surface: 2, mat: 1 }), { ...CTX, layers })[0].voice).toBe('ice');
+    expect(one(ev('Cut', { surface: 0 }))[0].voice).toBeUndefined();
+    const at = (k: string) => one(ev('DecorImpact', { mat: DECOR_KINDS.indexOf(k as never) }))[0].decor;
+    expect([at('pearl'), at('bow'), at('cream'), at('star')]).toEqual(['glass', 'felt', 'cream', 'candy']);
+  });
+  it('a knife drawn through stays within the budget and does not beat at the step rate', () => {
+    const d = new Director(), r = seq(), t: number[] = [];
+    for (let i = 0; i < 120; i++) if (d.plan([ev('Cut', { energy: 0.6 })], 1, i / 60, CTX, pan, r).length) t.push(i / 60);
+    expect(t.length).toBeGreaterThan(8); expect(t.length).toBeLessThan(2 * BUDGET.tool + BUDGET.tool);
+    const gaps = t.slice(1).map((v, i) => v - t[i]); expect(new Set(gaps.map((g) => g.toFixed(3))).size).toBeGreaterThan(2);
+  });
+});
+
 describe('modelled grains', () => {
   const SR = 48000;
   const avg = (n: number, f: (r: () => number) => Float32Array, q: (s: ReturnType<typeof spectrum>) => number) => { const r = seq(); let s = 0; for (let i = 0; i < n; i++) s += q(spectrum(f(r), SR)); return s / n; };
@@ -142,6 +166,24 @@ describe('modelled grains', () => {
       expect(avg(6, make, (q) => q.share(6000, 24000)), s + ' above 6 kHz').toBeLessThan(0.15);
       expect(avg(6, make, (q) => q.centroid), s + ' centroid').toBeLessThan(3600);
     }
+  });
+
+  it('the sounds of making things are soft: no tone, nothing sharp, ending in silence', () => {
+    const list: [string, (r: () => number) => Float32Array, number][] = [
+      ...(Object.keys(FLOW) as (keyof typeof FLOW)[]).flatMap((f) => [['pour ' + f, (r: () => number) => pourGrain(SR, FLOW[f], 0.4, r), 1700], ['drip ' + f, (r: () => number) => drip(SR, FLOW[f], r), 1500]] as [string, (r: () => number) => Float32Array, number][]),
+      ...(Object.keys(SWISH) as (keyof typeof SWISH)[]).map((s) => ['swish ' + s, (r: () => number) => swish(SR, SWISH[s], 0.3, r), 2600] as [string, (r: () => number) => Float32Array, number]),
+      ['demold', (r) => demoldPop(SR, WET.foam, r), 900],
+    ];
+    const r = seq();
+    for (const [name, make, top] of list) {
+      const g = make(r); let peak = 0; for (const v of g) peak = Math.max(peak, Math.abs(v));
+      expect(peak, name).toBeGreaterThan(0.85); expect(peak, name).toBeLessThanOrEqual(0.901); expect(Math.abs(g[g.length - 1]), name).toBeLessThan(0.02);
+      expect(avg(6, make, (q) => q.centroid), name + ' centroid').toBeLessThan(top);
+      expect(avg(6, make, (q) => q.share(6000, 24000)), name + ' above 6 kHz').toBeLessThan(0.05);
+      if (!name.startsWith('drip')) expect(avg(6, make, (q) => q.tonality), name + ' tonality').toBeLessThan(0.4);
+    }
+    const c = (['thick', 'mid', 'thin'] as const).map((f) => avg(10, (q) => pourGrain(SR, FLOW[f], 0.4, q), (q) => q.centroid));
+    expect(c[1]).toBeGreaterThan(c[0] * 1.2); expect(c[2]).toBeGreaterThan(c[1] * 1.2);
   });
 
   it('materials keep their order: wax dull, chocolate low, sugar crisp, ceramic brightest', () => {

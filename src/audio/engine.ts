@@ -8,9 +8,14 @@ import type { ContinuousState, PhysEvent } from '../physics/events';
 
 /** What the engine reads after each physics step: the step's events and continuous drive values. */
 export interface AudioFeed { readonly time: number; readonly bus: { readonly events: readonly PhysEvent[]; readonly count: number; readonly cont: ContinuousState } }
-import { Director, VoiceCtx, VoicePlan, clamp } from './director';
+import { CHANNEL, Director, VoiceCtx, VoicePlan, clamp, type Channel, type LayerVoice } from './director';
+import { layerMaterials } from '../physics/layers';
 import { SHELLS, type ShellVoice, type FillingVoice } from '../physics/materials';
-import { FRACTURE, WET, chip, crunch, skinPop, squelch, tear, type FractureTone, type WetTone } from './grains';
+import type { Recipe } from '../game/recipe';
+import { FLOW, FRACTURE, SWISH, WET, chip, crunch, demoldPop, drip, pourGrain, skinPop, squelch, swish, tear, type Flow, type FractureTone, type Swish, type WetTone } from './grains';
+import type { CraftSound } from '../craft/stations';
+import type { PropKind } from '../render/props';
+import { TOOLS } from '../physics/protocol';
 
 interface Grain { offset: number; dur: number; norm: number }
 interface Bank { buf: AudioBuffer; short: Grain[]; long: Grain[] }
@@ -19,9 +24,19 @@ export interface AudioSettings {
   volume: number; muted: boolean; samples: boolean;
   /** 0 = soft and round, 1 = crisp: how much of the top end gets through. */
   tone: number;
+  /** Volume of every channel, 0..1 (NORMAL: as mixed). */
+  mix: Record<Channel, number>;
 }
+export const NORMAL = 0.8;
+export const DEFAULT_MIX: Record<Channel, number> = { crunch: NORMAL, soft: NORMAL, fill: NORMAL, tool: NORMAL, craft: NORMAL, room: 0.5 };
+export const CHANNELS: [Channel, string, string][] = [
+  ['crunch', '脆皮', '壳裂开、碎片落下、掉粉'], ['soft', '软体', '内芯被捏、回弹、黏手、气泡'], ['fill', '夹心', '囊破掉、流出来、滴在垫子上'],
+  ['tool', '工具', '切、戳、刮和装饰碰撞'], ['craft', '制作过程', '倒料、搅拌、注射、脱模、涂刷'], ['room', '环境', '房间的回声和很轻的底噪'],
+];
+/** A tool in the hand that works on the toy's outside (coating, painting, decorating), as the sound hears it. */
+export interface HandSound { prop: PropKind; busy: boolean; speed: number; pan: number }
 
-type GrainKind = 'snap' | 'run' | 'plate' | 'peel' | 'chip' | 'soft' | 'rub' | 'wet' | 'gush' | 'skin' | 'rip';
+type GrainKind = 'snap' | 'run' | 'plate' | 'peel' | 'chip' | 'soft' | 'rub' | 'wet' | 'gush' | 'skin' | 'rip' | 'swish' | 'pour' | 'drip' | 'demold';
 const fr = (v: string): FractureTone => FRACTURE[v as ShellVoice] ?? FRACTURE.sugar;
 const wt = (v: string): WetTone => WET[v as FillingVoice] ?? WET.jam;
 /** A soft core tearing: the fracture of something with no hard pieces in it. */
@@ -37,18 +52,29 @@ const GRAINS: Record<GrainKind, { n: number; make: (sr: number, voice: string, k
   wet: { n: 8, make: (sr, v, k) => squelch(sr, wt(v), 0.09 + 0.12 * k, Math.random) },
   gush: { n: 3, make: (sr, v) => squelch(sr, wt(v), 0.6, Math.random) },
   skin: { n: 3, make: (sr, v) => skinPop(sr, wt(v), Math.random) },
+  swish: { n: 6, make: (sr, v, k) => swish(sr, SWISH[v as Swish] ?? SWISH.cloth, 0.12 + 0.2 * k, Math.random) },
+  pour: { n: 6, make: (sr, v, k) => pourGrain(sr, FLOW[v as Flow] ?? FLOW.mid, 0.2 + 0.25 * k, Math.random) },
+  drip: { n: 6, make: (sr, v) => drip(sr, FLOW[v as Flow] ?? FLOW.mid, Math.random) },
+  demold: { n: 3, make: (sr, v) => demoldPop(sr, wt(v), Math.random) },
   rip: { n: 5, make: (sr, v, k) => tear(sr, ripTone(v), 0.18 + 0.12 * k, 55 + 40 * k, Math.random) },
 };
 
 export class AudioEngine {
   ctx: AudioContext | null = null;
   readonly director = new Director();
-  settings: AudioSettings = { volume: 0.85, muted: false, samples: true, tone: 0.5 };
+  settings: AudioSettings = { volume: 0.85, muted: false, samples: true, tone: 0.5, mix: { ...DEFAULT_MIX } };
   /** Measured counters for the lab / tests. */
   readonly stats = { played: 0, active: 0, peakActive: 0, grains: 0, synth: 0, state: 'off' as string };
   panOf: (x: number, y: number, z: number) => number = (x) => clamp(x / 1.6, -1, 1);
   private master!: GainNode;
   private bus!: GainNode;
+  private ch!: Record<Channel, GainNode>;
+  /** The channel the voices being made now go to. */
+  private to!: GainNode;
+  private send!: GainNode;
+  private brook!: { gain: GainNode; filter: BiquadFilterNode };
+  private mist!: { gain: GainNode; filter: BiquadFilterNode };
+  private pourT = 0; private stirT = 0; private handT = 0; private pushT = 0; private toolT = 0; private wasLamp = false; private wasBusy = false;
   private noise!: AudioBuffer;
   private crunch: Bank | null = null;
   private squelch: Bank | null = null;
@@ -87,7 +113,11 @@ export class AudioEngine {
     this.master.gain.value = this.settings.muted ? 0 : this.settings.volume;
     const room = ctx.createConvolver();
     room.buffer = roomIR(ctx, 0.26);
-    const send = ctx.createGain(); send.gain.value = 0.12;
+    const send = this.send = ctx.createGain();
+    this.ch = {} as Record<Channel, GainNode>;
+    for (const [c] of CHANNELS) { const g = this.ch[c] = ctx.createGain(); g.connect(this.bus); }
+    this.to = this.ch.soft;
+    this.setMix({});
     this.bus.connect(this.dip); this.bus.connect(send); send.connect(room); room.connect(this.dip);
     this.dip.connect(this.shelf); this.shelf.connect(glue); glue.connect(limiter); limiter.connect(this.master); this.master.connect(ctx.destination);
     this.noise = whiteNoise(ctx, 2);
@@ -105,13 +135,33 @@ export class AudioEngine {
     if (this.ctx) this.master.gain.setTargetAtTime(muted ? 0 : this.settings.volume, this.ctx.currentTime, 0.03);
   }
 
+  /** Volume of single channels. */
+  setMix(m: Partial<Record<Channel, number>>): void {
+    Object.assign(this.settings.mix, m);
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    for (const [c] of CHANNELS) {
+      const v = clamp(this.settings.mix[c], 0, 1);
+      this.ch[c].gain.setTargetAtTime(c === 'room' ? 0.014 * v * v : (v / NORMAL) ** 1.6, t, 0.03);
+      if (c === 'room') this.send.gain.setTargetAtTime(0.24 * v * this.toy.room, t, 0.03);
+    }
+  }
+
   /** 0 = soft and round, 1 = crisp. */
   setTone(v: number): void {
     this.settings.tone = clamp(v, 0, 1);
     if (!this.ctx) return;
-    this.shelf.gain.value = -12 + 14 * this.settings.tone;
-    this.dip.gain.value = -5 + 6 * this.settings.tone;
+    const own = this.toy.bright - 0.5;
+    this.shelf.gain.value = -12 + 14 * this.settings.tone + 9 * own;
+    this.dip.gain.value = -5 + 6 * this.settings.tone + 5 * own;
   }
+
+  /** The sound the player gave this toy (part of its recipe): higher or lower, rounder or crisper, more or less room. */
+  setToy(a: Recipe['audio']): void {
+    this.toy = { rate: 2 ** ((a.pitch - 0.5) * 1.1), bright: a.bright, room: a.room / 0.3 };
+    this.setTone(this.settings.tone); this.setMix({});
+  }
+  toy = { rate: 1, bright: 0.5, room: 1 };
 
   private async loadBank(url: string, shortLen: [number, number], longLen: [number, number]): Promise<Bank | null> {
     try {
@@ -132,7 +182,7 @@ export class AudioEngine {
       const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.Q.value = 0.4; filter.frequency.value = 500;
       const gain = ctx.createGain(); gain.gain.value = 0;
       const pan = ctx.createStereoPanner();
-      loopNoise().connect(filter); filter.connect(gain); gain.connect(pan); pan.connect(this.bus);
+      loopNoise().connect(filter); filter.connect(gain); gain.connect(pan); pan.connect(this.ch.tool);
       this.rub = { gain, filter, pan };
     }
     // Squeezing: the core shifting (low, soft); wet cores add the squelch recording, see wetLoop.
@@ -140,27 +190,39 @@ export class AudioEngine {
       const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 300; filter.Q.value = 0.5;
       const gain = ctx.createGain(); gain.gain.value = 0;
       const wet = ctx.createGain(); wet.gain.value = 0;
-      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus); wet.connect(this.bus);
+      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.ch.soft); wet.connect(this.ch.soft);
       this.bed = { gain, filter, wet };
     }
     // Rebound air: the filler breathing back in.
     {
       const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 420;
       const gain = ctx.createGain(); gain.gain.value = 0;
-      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus);
+      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.ch.soft);
       this.air = { gain, filter };
     }
     {
       const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 600; filter.Q.value = 0.6;
       const gain = ctx.createGain(); gain.gain.value = 0;
-      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus);
+      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.ch.fill);
       this.flow = { gain, filter };
     }
     {
       const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 220; filter.Q.value = 1;
       const gain = ctx.createGain(); gain.gain.value = 0;
-      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.bus);
+      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.ch.fill);
       this.slosh = { gain, filter };
+    }
+    // Making things: the rush of what is poured or stirred, and the mist of a spray can.
+    for (const [k, f0] of [['brook', 420], ['mist', 1900]] as const) {
+      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = f0; filter.Q.value = 0.4;
+      const gain = ctx.createGain(); gain.gain.value = 0;
+      loopNoise().connect(filter); filter.connect(gain); gain.connect(this.ch.craft);
+      this[k] = { gain, filter };
+    }
+    // A quiet room: hardly more than the absence of digital silence. Its level is the channel's.
+    {
+      const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 240; filter.Q.value = 0.3;
+      loopNoise().connect(filter); filter.connect(this.ch.room);
     }
   }
 
@@ -177,12 +239,21 @@ export class AudioEngine {
   private prepare(v: VoiceCtx): void {
     this.prepared = v;
     const want = (k: GrainKind, voice: string) => { if (!this.grains.has(k + voice) && !this.todo.some((t) => t[0] === k && t[1] === voice)) this.todo.push([k, voice]); };
-    const shells = [...new Set((v.layers?.length ? v.layers.map((l) => l.shell) : []) as string[])].reverse();
+    const shells = [...new Set((v.layers ?? []).filter(Boolean).map((l) => l.shell as string))].reverse();
     for (const sh of shells) for (const k of ['snap', 'run', 'plate', 'peel', 'chip', 'rub'] as const) want(k, sh);
     want('soft', 'glaze'); want('wet', v.filler); want('rip', v.filler); want('skin', v.filler);
     for (const f of new Set(v.fillings ?? [])) for (const k of ['skin', 'gush', 'wet'] as const) want(k, f);
     if (v.fillings?.includes('grain')) want('chip', 'biscuit');
+    want('swish', 'blade'); want('swish', 'powder'); want('chip', 'crystal'); want('chip', 'sugar');
   }
+  /** The grains of the workbench, queued when it is first used. */
+  private prepareCraft(): void {
+    for (const f of ['thin', 'mid', 'thick'] as const) for (const k of ['pour', 'drip'] as const) if (!this.grains.has(k + f)) this.todo.push([k, f]);
+    for (const s of ['bristle', 'spray', 'cloth', 'blade'] as const) if (!this.grains.has('swish' + s)) this.todo.push(['swish', s]);
+    if (!this.grains.has('chipbiscuit')) this.todo.push(['chip', 'biscuit']);
+    this.craftReady = true;
+  }
+  private craftReady = false;
 
   private bank(kind: GrainKind, voice: string): AudioBuffer[] {
     const key = kind + voice, have = this.grains.get(key);
@@ -200,8 +271,10 @@ export class AudioEngine {
   /** Voice context for the current toy. */
   static voiceCtx(w: Pick<ToyState, 'recipe' | 'shellMat' | 'filler' | 'fluids'>): VoiceCtx {
     const r = w.recipe;
-    const layers = r.shells.map((s) => ({ shell: SHELLS[s.type].voice, hardness: s.sliders.hardness, thickness: s.sliders.thickness }));
-    const o = layers[layers.length - 1];
+    // Events name the coat and the material in it: layer + 4 x material (0 = the layer's own, then what was brushed on).
+    const layers: LayerVoice[] = [];
+    r.shells.forEach((s, i) => layerMaterials(s).types.forEach((t, m) => { layers[i + 4 * m] = { shell: SHELLS[t].voice, hardness: s.sliders.hardness, thickness: s.sliders.thickness }; }));
+    const o = layers[r.shells.length - 1];
     return {
       shell: o ? o.shell : w.shellMat.base.voice, filler: w.filler.base.voice,
       hardness: o ? o.hardness : 0.5, thickness: o ? o.thickness : 0.5,
@@ -229,14 +302,83 @@ export class AudioEngine {
     const plans = this.director.plan(bus.events, bus.count, w.time, vctx, this.panOf);
     for (const p of plans) {
       if (this.stats.active > 44 && p.gain < 0.35) continue;
+      this.to = this.ch[CHANNEL[p.kind]];
       this.play(p, when + p.delay, vctx);
     }
     this.continuous(w, vctx, when);
   }
 
+  /**
+   * Once per drawn frame while something is made: the station's own drives (how fast it pours, stirs, presses) and the
+   * tool in the hand. Grains follow each other at irregular gaps, closer and louder the more is going on.
+   */
+  craft(s: CraftSound | null, hand: HandSound | null, dt: number): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') { if (s) s.hits.length = 0; return; }
+    if (s && !this.craftReady) this.prepareCraft();
+    const next = this.todo.shift();
+    if (next) this.bank(next[0], next[1]);
+    this.to = this.ch.craft;
+    const t = ctx.currentTime + 0.01, rand = Math.random, flow = (k: number): Flow => (k < 0.12 ? 'thin' : k < 0.5 ? 'mid' : 'thick');
+    const pour = s?.pour ?? 0, stir = s?.stir ?? 0, thick = s?.thick ?? 0, grain = s?.grain ?? 0;
+    this.brook.gain.gain.setTargetAtTime((0.05 * pour + 0.045 * stir) * (1 - 0.6 * thick) * (1 - 0.7 * grain), t, 0.06);
+    this.brook.filter.frequency.setTargetAtTime(260 + 420 * Math.max(pour * (1 - 0.7 * thick), 0.7 * stir), t, 0.06);
+    if (s) {
+      this.pourT -= dt; this.stirT -= dt; this.pushT -= dt;
+      if (pour > 0.05 && this.pourT <= 0) {
+        this.pourT = (0.06 + 0.16 * rand()) / (0.5 + pour);
+        if (rand() > grain) this.shot('pour', flow(thick), t, (0.12 + 0.3 * pour) * (0.7 + 0.5 * rand()), 0.85 + 0.35 * rand(), 0.2, 0.1);
+        else for (let i = 0; i < 3; i++) this.shot('chip', 'biscuit', t + 0.05 * rand(), (0.05 + 0.14 * pour) * (0.5 + rand()), 0.9 + 0.7 * rand(), 0.35, 0.3 * (rand() - 0.5));
+      }
+      if (stir > 0.06 && this.stirT <= 0) {
+        this.stirT = (0.1 + 0.2 * rand()) / (0.35 + stir);
+        // The stick against the wall of the bowl now and then; the mix folding over it; hard grains grinding.
+        if (rand() < 0.12) this.shot('soft', 'glaze', t, 0.1 + 0.16 * stir, 1.5 + 0.4 * rand(), 0.25, 0.2 * (rand() - 0.5));
+        if (rand() > grain) this.shot(thick > 0.3 || rand() < 0.4 ? 'pour' : 'swish', thick > 0.3 || rand() < 0.4 ? flow(thick) : 'cloth', t, (0.07 + 0.22 * stir) * (0.6 + 0.6 * rand()), 0.7 + 0.3 * rand() + 0.2 * stir, 0.16, 0.3 * (rand() - 0.5));
+        else for (let i = 0; i < 4; i++) this.shot('chip', 'biscuit', t + 0.09 * rand(), 0.04 + 0.13 * stir * rand(), 0.8 + 0.8 * rand(), 0.35, 0.4 * (rand() - 0.5));
+      }
+      if (s.inject > 0.03 && this.pushT <= 0) {
+        // The plunger creeping in its barrel, and what it pushes making room.
+        this.pushT = 0.12 + 0.2 * rand();
+        this.shot('swish', 'cloth', t, 0.05 + 0.12 * s.inject, 1.2 + 0.3 * rand(), 0.2, 0);
+        this.shot('pour', flow(0.15 + 0.85 * thick), t + 0.02 * rand(), 0.1 + 0.26 * s.inject, 0.75 + 0.3 * rand(), 0.14, 0);
+      }
+      const lamp = s.lamp > 0;
+      if (lamp !== this.wasLamp) { this.wasLamp = lamp; this.shot('soft', 'glaze', t, 0.22, lamp ? 1.8 : 1.5, 0.3, 0.2); }
+      for (const h of s.hits) {
+        if (h.kind === 'drop') this.shot('drip', flow(thick), t, 0.16 + 0.24 * h.k, 0.9 + 0.3 * rand(), 0.3, 0.1);
+        else if (h.kind === 'snip') { this.shot('swish', 'blade', t, 0.2 + 0.25 * h.k, 1, 0.35, 0); this.shot('soft', 'glaze', t + 0.09, 0.2, 1.2, 0.2, 0); }
+        else this.shot('pour', 'thick', t, 0.2 + 0.25 * h.k, 1.1, 0.2, 0);
+      }
+      s.hits.length = 0;
+    }
+    // A tool going over the outside of the toy.
+    const h = hand?.busy ? hand : null, v = clamp((h?.speed ?? 0) / 4, 0, 1), can = h?.prop === 'spray' || h?.prop === 'airbrush';
+    this.mist.gain.gain.setTargetAtTime(can ? 0.028 : 0, t, can ? 0.02 : 0.05);
+    this.handT -= dt;
+    if (h && !this.wasBusy && (h.prop === 'stamp' || h.prop === 'tweezers')) this.shot('soft', 'glaze', t, 0.3, h.prop === 'stamp' ? 0.9 : 1.5, 0.25, h.pan);
+    if (h && (v > 0.03 || can) && this.handT <= 0 && h.prop !== 'stamp' && h.prop !== 'tweezers') {
+      this.handT = (0.07 + 0.1 * rand()) / (0.6 + v);
+      if (can) this.shot('swish', 'spray', t, 0.05 + 0.06 * rand(), 0.85 + 0.3 * rand(), 0.22, h.pan);
+      else if (h.prop === 'roller') { this.shot('swish', 'cloth', t, 0.06 + 0.12 * v, 0.8, 0.12, h.pan); if (rand() < 0.5) this.shot('wet', 'syrup', t, 0.05 + 0.12 * v, 1.1 + 0.4 * rand(), 0.12, h.pan, 0.07); }
+      else if (h.prop === 'spatula') { this.shot('swish', 'blade', t, 0.05 + 0.13 * v, 0.7 + 0.2 * v, 0.16, h.pan); if (rand() < 0.35) this.shot('pour', 'thick', t, 0.05 + 0.1 * v, 1.1, 0.12, h.pan); }
+      else if (h.prop === 'sponge') this.shot('swish', 'cloth', t, 0.07 + 0.16 * v, 0.9 + 0.3 * v, 0.14, h.pan);
+      else this.shot('swish', 'bristle', t, (h.prop === 'brush' ? 0.06 : 0.035) + 0.14 * v, 0.8 + 0.3 * v + 0.15 * rand(), 0.2, h.pan);
+    }
+    this.wasBusy = !!h;
+  }
+
   private continuous(w: AudioFeed, v: VoiceCtx, when: number): void {
     const c = w.bus.cont, T = 0.05, force = clamp(c.force, 0, 1), rand = Math.random;
     const shellRub = c.shellContact;
+    this.to = this.ch.tool;
+    // A blade or needle on its way through the core, a roller or a plate moving over the outside.
+    this.toolT -= 1 / 60;
+    const tool = TOOLS[c.tool], ts = clamp(c.toolSpeed / 3, 0, 1) * clamp(0.25 + c.toolForce, 0, 1);
+    if (c.tool > 0 && ts > 0.05 && this.toolT <= 0 && (tool === 'cut' || tool === 'poke' || tool === 'roller' || tool === 'plate' || tool === 'twist')) {
+      this.toolT = (0.09 + 0.14 * rand()) / (0.5 + ts);
+      this.shot('swish', tool === 'cut' || tool === 'poke' ? 'blade' : 'cloth', when + 0.01 * rand(), 0.05 + 0.18 * ts, 0.7 + 0.3 * rand(), 0.16, this.panOf(c.pan, 1, 0));
+    }
     const slide = clamp((c.slide - 0.25) * 0.4, 0, 1);
     this.rub.gain.gain.setTargetAtTime(slide * (0.3 + 0.7 * force) * (0.35 + 0.65 * c.area) * (0.09 + 0.05 * (1 - shellRub)), when, T);
     this.rub.filter.frequency.setTargetAtTime(380 + 700 * shellRub * slide + 260 * slide, when, T);
@@ -246,9 +388,10 @@ export class AudioEngine {
       this.rubGrainT -= 1 / 60;
       if (this.rubGrainT <= 0) {
         this.rubGrainT = 0.05 + (0.16 * rand()) / (0.3 + slide);
-        this.shot('rub', outerVoice(v), when + rand() * 0.012, (0.05 + 0.2 * slide * force) * shellRub, 0.9 + 0.35 * rand(), 0.5, this.panOf(c.pan, 1, 0));
+        this.shot('rub', outerVoice(v), when + rand() * 0.012, (0.05 + 0.2 * slide * force) * shellRub, (0.9 + 0.35 * rand()) * this.toy.rate, 0.5, this.panOf(c.pan, 1, 0));
       }
     }
+    this.to = this.ch.soft;
     const wet = clamp(v.wet * 1.2, 0, 1);
     const comp = clamp(c.compression * 9, 0, 1);
     this.bed.gain.gain.setTargetAtTime(comp * 0.12 * (0.3 + 0.7 * force), when, 0.06);
@@ -259,7 +402,7 @@ export class AudioEngine {
     this.creakT -= 1 / 60;
     if (st > 0.12 && this.creakT <= 0) {
       this.creakT = 0.12 + (0.3 * rand()) / (0.3 + st);
-      this.shot('rip', v.filler, when + rand() * 0.012, 0.05 + 0.16 * st, 0.75 + 0.3 * rand() + 0.2 * st, 0.3, this.panOf(c.pan, 1, 0));
+      this.shot('rip', v.filler, when + rand() * 0.012, 0.05 + 0.16 * st, (0.75 + 0.3 * rand() + 0.2 * st) * this.toy.rate, 0.3, this.panOf(c.pan, 1, 0));
     }
     this.air.gain.gain.setTargetAtTime(clamp(c.rebound * 6, 0, 1) * 0.06 * (1 - c.exposure * 0.3), when, 0.08);
     const out = clamp(c.outflow * 1.4, 0, 1), airy = v.fillings?.[0] === 'air';
@@ -272,6 +415,7 @@ export class AudioEngine {
 
   private play(p: VoicePlan, t: number, v: VoiceCtx): void {
     const sh = p.voice ?? outerVoice(v), fill = p.voice ?? v.fillings?.[0] ?? 'jam';
+    p.rate *= this.toy.rate;
     const { gain: g, rate: r, bright: b, pan } = p;
     switch (p.kind) {
       case 'crack':
@@ -307,6 +451,22 @@ export class AudioEngine {
       case 'hiss': this.breath(t, g * 0.4, 1500 * r, p.dur * 1.6, pan); break;
       case 'rip': this.shot('rip', v.filler, t, g, r, b, pan, p.dur); break;
       case 'fwump': this.breath(t, g * 0.5, 260 * r, p.dur, pan); break;
+      case 'slice': case 'stab':
+        this.shot('swish', 'blade', t, g * 0.8, r, b, pan);
+        if (p.surface !== 2) this.shot('rip', v.filler, t + 0.01, g * 0.6, r, 0.3, pan, 0.14); else if (p.kind === 'stab') this.shot('chip', sh, t, g * 0.5, 0.85 * r, 0.3, pan);
+        if (p.kind === 'stab' && p.surface !== 2) this.shot('skin', v.filler, t, g * 0.4, 1.2, 0.3, pan, 0.07);
+        break;
+      case 'scrape': if (p.surface === 2) this.shot('rub', sh, t, g * 0.8, r, b, pan); else this.shot('swish', 'cloth', t, g, r, b, pan); break;
+      case 'dust': this.shot('swish', 'powder', t, g, r, b, pan); break;
+      case 'knock': case 'unstick': {
+        if (p.kind === 'unstick') this.shot('rip', 'cream', t, g * 0.8, 1.2 * r, 0.25, pan, 0.09);
+        const d = p.decor, k = p.kind === 'unstick' ? 0.35 : 1, soft = p.surface === 0 ? 0.6 : 1;
+        if (d === 'glass') this.shot('chip', 'crystal', t, g * k * 0.7 * soft, 0.8 * r, b * 0.8, pan); else if (d === 'candy') this.shot('chip', 'sugar', t, g * k * soft, r, b, pan);
+        else if (d === 'cream') this.shot('wet', 'cream', t, g * k, r, 0.2, pan, 0.1); else if (d === 'crumb') this.shot('swish', 'powder', t, g * k * 0.4, 1.2, 0.3, pan, 0.06);
+        this.shot('soft', 'glaze', t, g * k * (d === 'felt' ? 0.9 : 0.4), 1.1, 0.2, pan);
+        break;
+      }
+      case 'demold': this.shot('demold', v.filler, t, g, r, b, pan); break;
     }
   }
 
@@ -335,7 +495,7 @@ export class AudioEngine {
     s.buffer = buf; s.playbackRate.value = rate;
     f.type = 'lowpass'; f.frequency.value = clamp(cut, 200, 16000); f.Q.value = 0.3;
     out.pan.value = pan;
-    s.connect(f); f.connect(n); n.connect(out); out.connect(this.bus);
+    s.connect(f); f.connect(n); n.connect(out); out.connect(this.to);
     const end = t + seconds, fade = Math.min(0.05, seconds * 0.3);
     if (attack > 0) { n.gain.setValueAtTime(0, t); n.gain.linearRampToValueAtTime(gain, t + attack); } else n.gain.setValueAtTime(gain, t);
     n.gain.setValueAtTime(gain, end - fade); n.gain.linearRampToValueAtTime(0, end);
@@ -348,7 +508,7 @@ export class AudioEngine {
     const ctx = this.ctx!, s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), n = ctx.createGain(), out = ctx.createStereoPanner();
     s.buffer = this.noise; s.start(t, Math.random() * 1.2, dur + 0.05);
     f.type = 'lowpass'; f.frequency.value = clamp(freq, 80, 4000); f.Q.value = 0.4; out.pan.value = pan;
-    s.connect(f); f.connect(n); n.connect(out); out.connect(this.bus);
+    s.connect(f); f.connect(n); n.connect(out); out.connect(this.to);
     n.gain.setValueAtTime(0, t); n.gain.linearRampToValueAtTime(gain, t + dur * 0.25); n.gain.linearRampToValueAtTime(0, t + dur);
     this.stats.synth++;
     this.track(out, t + dur);
@@ -366,7 +526,7 @@ export class AudioEngine {
   resume(): void { void this.ctx?.resume(); }
 }
 
-function outerVoice(v: VoiceCtx): string { return v.layers?.length ? v.layers[v.layers.length - 1].shell : v.shell; }
+function outerVoice(v: VoiceCtx): string { return v.shell; }
 
 function whiteNoise(ctx: BaseAudioContext, seconds: number): AudioBuffer {
   const b = ctx.createBuffer(1, Math.floor(ctx.sampleRate * seconds), ctx.sampleRate);

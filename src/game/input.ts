@@ -6,20 +6,33 @@
 // commands (begin / end) and one [drive, pressure] pair per physics step.
 import type { Stage } from '../render/stage';
 import type { PhysicsClient } from './physics';
-import { Drive, type Ray } from '../physics/protocol';
+import { Drive, type Ray, type ToolName } from '../physics/protocol';
 
 interface Pt { id: number; x: number; y: number; x0: number; y0: number; t0: number; type: string; pressure: number }
-type Mode = 'idle' | 'paint' | 'press' | 'orbit' | 'pinch' | 'squeeze' | 'two' | 'two-squeeze' | 'two-stretch' | 'two-orbit';
+type Mode = 'idle' | 'paint' | 'grip' | 'press' | 'hand' | 'near' | 'orbit' | 'pinch' | 'squeeze' | 'two' | 'two-squeeze' | 'two-stretch' | 'two-orbit';
+
+/** Something on the workbench that takes the pointer; down() says whether it does. */
+export interface Grip { down(r: Ray): boolean; move(r: Ray): void; up(): void }
 
 export class InputController {
+  grip: Grip | null = null;
+  /** Follows the pointer over the toy while there is a tool to show: hit as in raycastSurface (null: off the toy). */
+  hover: ((hit: Float64Array | null) => void) | null = null;
+  private lastHover = 0;
   mode: Mode = 'idle';
   /** Current virtual pressure 0..1 (shown in the HUD). */
   pressure = 0;
-  squeezeHeld = false;
-  /** Touch-friendly toggle: one finger pinches and pulls instead of pressing. */
-  pinchMode = false;
-  /** When set (DIY brush or sculpt), pointer strokes on the toy call it with rest-space points instead of pressing. */
-  paint: ((x: number, y: number, z: number) => void) | null = null;
+  /** What the pointer does on the toy: press with a finger, or work with one of the hand tools. */
+  tool: ToolName = 'finger';
+  /**
+   * When set (DIY brush, sculpt, decorations), pointer strokes on the toy call it instead of pressing: made-shape
+   * point and normal, and whether this is the first point of the stroke.
+   */
+  paint: ((x: number, y: number, z: number, nx: number, ny: number, nz: number, first: boolean) => void) | null = null;
+  /** End of a paint stroke. */
+  paintEnd: (() => void) | null = null;
+  /** Seconds between two points of a stroke. */
+  paintEvery = 0.04;
   private hit = new Float64Array(10);
   private lastPaint = 0;
   enabled = true;
@@ -76,23 +89,54 @@ export class InputController {
     if (e.pointerType === 'mouse' && e.button === 2) { this.mode = 'orbit'; this.lastOrbit = { x: e.clientX, y: e.clientY }; return; }
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     const ray = this.stage.ray(e.clientX, e.clientY);
+    if (this.grip?.down(ray)) { this.mode = 'grip'; return; }
     if (this.paint) {
       if (this.paintAt(ray, true)) { this.mode = 'paint'; return; }
       this.mode = 'orbit'; this.lastOrbit = { x: e.clientX, y: e.clientY }; return;
     }
-    if (this.squeezeHeld || this.keySqueeze) { this.beginSqueeze(); return; }
-    if (e.shiftKey || this.pinchMode) {
+    const on = this.hits(ray);
+    if (this.keySqueeze || (on && this.tool === 'squeeze')) { this.beginSqueeze(); return; }
+    if (e.shiftKey || this.tool === 'stretch') {
       const f = this.stage.forward();
-      if (this.hits(ray)) { this.phys.tool({ op: 'pinchBegin', i: 0, ray, f }); this.mode = 'pinch'; this.ray = ray; this.holdT = 0; return; }
+      if (on) { this.phys.tool({ op: 'pinchBegin', i: 0, ray, f }); this.mode = 'pinch'; this.ray = ray; this.holdT = 0; return; }
+    } else if (this.tool !== 'finger' && this.tool !== 'squeeze') {
+      if (on || (this.tool === 'tweezers' && this.nearChip(ray))) { this.beginHand(ray, false); return; }
+      // A cut starts beside the thing that is cut: the knife waits for the toy to come under it.
+      if (this.tool === 'cut' && this.beside(e.clientX, e.clientY)) { this.mode = 'near'; this.lastOrbit = { x: e.clientX, y: e.clientY }; return; }
+      this.mode = 'orbit'; this.lastOrbit = { x: e.clientX, y: e.clientY }; return;
     }
-    if (this.hits(ray)) { this.phys.tool({ op: 'fingerBegin', ray }); this.mode = 'press'; this.ray = ray; this.holdT = 0; return; }
+    if (on) { this.phys.tool({ op: 'fingerBegin', ray }); this.mode = 'press'; this.ray = ray; this.holdT = 0; return; }
     this.mode = 'orbit';
     this.lastOrbit = { x: e.clientX, y: e.clientY };
   };
 
+  private beginHand(ray: Ray, outside: boolean): void {
+    const [rx, rz] = this.stage.right();
+    this.phys.tool({ op: 'handBegin', tool: this.tool, ray, f: this.stage.forward(), r: [rx, 0, rz], outside });
+    this.mode = 'hand'; this.ray = ray; this.holdT = 0;
+  }
+
+  /** Off the toy, but no further than a third of its size. */
+  private beside(x: number, y: number): boolean {
+    const w = this.phys.world;
+    if (!w) return false;
+    const ray = this.stage.ray(x, y), c = w.center(), k = (c[0] - ray.ox) * ray.dx + (c[1] - ray.oy) * ray.dy + (c[2] - ray.oz) * ray.dz;
+    return k > 0 && Math.hypot(ray.ox + ray.dx * k - c[0], ray.oy + ray.dy * k - c[1], ray.oz + ray.dz * k - c[2]) < w.extent() * 1.7;
+  }
+
+  /** The stroke that began beside the toy: along it, the first place where the toy faces the hand. */
+  private approach(x: number, y: number): void {
+    const a = this.lastOrbit, n = Math.max(1, Math.ceil(Math.hypot(x - a.x, y - a.y) / 6)), H = this.hit;
+    for (let i = 1; i <= n; i++) {
+      const ray = this.stage.ray(a.x + ((x - a.x) * i) / n, a.y + ((y - a.y) * i) / n);
+      if (this.hits(ray) && -(H[3] * ray.dx + H[4] * ray.dy + H[5] * ray.dz) > 0.35) { this.beginHand(ray, true); this.ray = this.stage.ray(x, y); return; }
+    }
+    this.lastOrbit = { x, y };
+  }
+
   private move = (e: PointerEvent): void => {
     const p = this.pts.get(e.pointerId);
-    if (!p) return;
+    if (!p) { this.overAt(e); return; }
     p.x = e.clientX; p.y = e.clientY; p.pressure = e.pressure;
     if (this.mode === 'orbit') {
       const dx = e.clientX - this.lastOrbit.x, dy = e.clientY - this.lastOrbit.y;
@@ -100,10 +144,21 @@ export class InputController {
       this.stage.rotate(-dx * 0.008, dy * 0.006);
       return;
     }
+    if (this.mode === 'near') { this.approach(e.clientX, e.clientY); return; }
+    if (this.mode === 'grip') { this.grip?.move(this.stage.ray(e.clientX, e.clientY)); return; }
     if (this.mode === 'paint') { this.paintAt(this.stage.ray(e.clientX, e.clientY), false); return; }
-    if (this.mode === 'press' || this.mode === 'pinch') this.ray = this.stage.ray(e.clientX, e.clientY);
+    if (this.mode === 'press' || this.mode === 'pinch' || this.mode === 'hand') this.ray = this.stage.ray(e.clientX, e.clientY);
     if (this.mode.startsWith('two')) this.moveTwo();
   };
+
+  /** A mouse moving with no button down: the tool in hand follows it. */
+  private overAt(e: PointerEvent): void {
+    if ((!this.grip && !this.hover) || e.pointerType === 'touch' || !this.enabled || performance.now() - this.lastHover < 24) return;
+    this.lastHover = performance.now();
+    const ray = this.stage.ray(e.clientX, e.clientY);
+    this.grip?.move(ray);
+    this.hover?.(this.hits(ray) ? this.hit : null);
+  }
 
   private up = (e: PointerEvent): void => {
     if (!this.pts.has(e.pointerId)) return;
@@ -133,12 +188,31 @@ export class InputController {
 
   private paintAt(ray: Ray, first: boolean): boolean {
     const now = performance.now();
-    if (!first && now - this.lastPaint < 40) return true;
+    if (!first && now - this.lastPaint < this.paintEvery * 1000) return true;
     if (!this.hits(ray)) return false;
     this.lastPaint = now;
+    this.hover?.(this.hit);
     // Rest-space point (the toy's undeformed shape): paint and sculpt stick to the material, not to where it sags.
-    this.paint?.(this.hit[6], this.hit[7], this.hit[8]);
+    const w = this.phys.world!, t = this.hit[9] * 3, I = w.asset.surface.indices, P = w.asset.surface.positions, a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+    const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, l = Math.hypot(nx, ny, nz) || 1;
+    this.paint?.(this.hit[6], this.hit[7], this.hit[8], nx / l, ny / l, nz / l, first);
     return true;
+  }
+
+  /** Is a loose piece of shell under the pointer (tweezers)? */
+  private nearChip(r: Ray): boolean {
+    const w = this.phys.world;
+    if (!w) return false;
+    for (const L of w.layers) {
+      const T = L.asset.tiles, X = L.top;
+      if (L.real) for (let t = 0; t < T.count; t++) {
+        if (!L.shell.coated[t] || L.shell.attached[t]) continue;
+        const o = T.vertStart[t] * 3, x = X[o] - r.ox, y = X[o + 1] - r.oy, z = X[o + 2] - r.oz, k = x * r.dx + y * r.dy + z * r.dz;
+        if (k > 0 && Math.hypot(x - r.dx * k, y - r.dy * k, z - r.dz * k) < 0.16) return true;
+      }
+    }
+    return false;
   }
 
   private beginSqueeze(): void {
@@ -150,6 +224,9 @@ export class InputController {
 
   private endSingle(): void {
     if (this.mode === 'press') this.phys.tool({ op: 'fingerEnd' });
+    if (this.mode === 'hand') this.phys.tool({ op: 'handEnd' });
+    if (this.mode === 'paint') this.paintEnd?.();
+    if (this.mode === 'grip') this.grip?.up();
     if (this.mode === 'pinch') this.phys.tool({ op: 'pinchEnd', i: 0 });
     if (this.mode === 'squeeze') this.phys.tool({ op: 'squeezeEnd' });
     this.mode = 'idle';
@@ -158,7 +235,7 @@ export class InputController {
 
   private beginTwo(): void {
     // A finger already pressing lets go; the two-finger gesture decides what happens next.
-    if (this.mode === 'press') this.phys.tool({ op: 'fingerEnd' });
+    this.endSingle();
     const [a, b] = [...this.pts.values()];
     this.d0 = Math.hypot(a.x - b.x, a.y - b.y);
     this.c0x = (a.x + b.x) / 2; this.c0y = (a.y + b.y) / 2;
@@ -215,6 +292,8 @@ export class InputController {
 
   cancelAll(): void {
     this.phys.tool({ op: 'cancel' });
+    if (this.mode === 'paint') this.paintEnd?.();
+    if (this.mode === 'grip') this.grip?.up();
     this.pts.clear();
     this.mode = 'idle';
     this.keySqueeze = false;
@@ -234,6 +313,7 @@ export class InputController {
   preStep(dt: number, out: number[]): void {
     switch (this.mode) {
       case 'press': this.pressure = this.virtualPressure(dt); out.push(Drive.Press, this.pressure); break;
+      case 'hand': this.pressure = this.virtualPressure(dt); out.push(Drive.Hand, this.pressure); break;
       case 'pinch': this.pressure = this.virtualPressure(dt, 0.8); out.push(Drive.Pinch, this.pressure); break;
       case 'squeeze': this.pressure = this.virtualPressure(dt); out.push(Drive.Squeeze, this.pressure); break;
       case 'two-squeeze': this.pressure = this.squeezeP; out.push(Drive.Squeeze, this.squeezeP); break;

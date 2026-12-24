@@ -1,7 +1,9 @@
 // DIY 2.0 editors with real (trusted) input against the production build: shape edits, a freehand outline mold,
 // sculpting on the toy, undo / redo, core blends and regions. Every check reads the running toy, not the UI alone.
 import { test, expect, Page } from '@playwright/test';
-import { open, stats, toy, shot, record, noErrors } from './helpers';
+import { ADORN, COAT_TOOLS, COLOR_MODES, COVERAGE, FACES, FINISHES, PAINT_CARDS, PARTICLES, PATTERNS } from '../src/game/choices';
+import { FILLER_TYPES, SHELL_TYPES } from '../src/game/recipe';
+import { open, stats, toy, toyTime, shot, record, noErrors } from './helpers';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -107,13 +109,15 @@ test('every option in every step shows a picture that loads', async ({ page }) =
     shown[step] = pics.n;
   };
   await check('mold');
-  for (const [name, step] of [['调填充', 'core'], ['包夹心', 'filling'], ['加装饰', 'decor'], ['裹脆壳', 'shell']] as const) {
+  for (const [name, step] of [['调填充', 'core'], ['搅拌倒模', 'mix'], ['包夹心', 'filling'], ['加颗粒', 'decor'], ['裹脆壳', 'shell'], ['涂颜色', 'paint'], ['贴装饰', 'adorn']] as const) {
     await page.locator('.steps .step', { hasText: name }).click();
     await ready(page);
     if (step === 'filling') { await page.getByRole('button', { name: '草莓爆浆' }).click(); await ready(page); }
     await check(step);
   }
-  expect(shown.mold).toBe(33); expect(shown.core).toBe(16); expect(shown.filling).toBeGreaterThan(6); expect(shown.decor).toBe(22); expect(shown.shell).toBe(18);
+  // Counted from the lists the panels are made of, so an option that lost its card fails too.
+  expect(shown).toMatchObject({ mold: 33, core: FILLER_TYPES.length + COLOR_MODES.length, mix: FILLER_TYPES.length, decor: PARTICLES.length, shell: SHELL_TYPES.length + COVERAGE.length + COAT_TOOLS.length + COLOR_MODES.length, paint: PAINT_CARDS.length + FINISHES.length + PATTERNS.length, adorn: ADORN.length + FACES.length });
+  expect(shown.filling).toBeGreaterThan(6);
   record('diy2-pictures', shown);
   noErrors(errors);
 });
@@ -152,13 +156,13 @@ test('fillings: inject jam, place it by clicking, wrap it, and squeeze until it 
   await page.getByRole('button', { name: '新做一个' }).click();
   await ready(page, 'ball');
   await page.getByRole('button', { name: /下一步：调填充/ }).click();
-  await page.getByRole('button', { name: /下一步：包夹心/ }).click();
+  await page.locator('.steps .step', { hasText: '包夹心' }).click();
   await page.getByRole('button', { name: '草莓爆浆' }).click();
   await page.waitForFunction(() => window.__crackle.ready() && window.__crackle.stats().sacs.length === 1, null, { timeout: 20_000 });
   await page.waitForTimeout(800);
   await shot(page, 'diy2-04-filling');
   // A second sac goes beside the first; clicking the toy moves the selected one.
-  await page.getByRole('button', { name: '+ 注入一个夹心' }).click();
+  await page.getByRole('button', { name: '+ 加一个夹心' }).click();
   await page.waitForFunction(() => window.__crackle.ready() && window.__crackle.stats().sacs.length === 2, null, { timeout: 20_000 });
   await page.waitForTimeout(700);
   const before = (await draft(page)).fillings[1];
@@ -172,7 +176,7 @@ test('fillings: inject jam, place it by clicking, wrap it, and squeeze until it 
   await page.waitForFunction(() => window.__crackle.ready() && window.__crackle.stats().sacs.length === 1, null, { timeout: 20_000 });
 
   // Play it with its shell on.
-  await page.getByRole('button', { name: /^\d\s*完成$/ }).click();
+  await page.getByRole('button', { name: /^\d+\s*完成$/ }).click();
   await ready(page, 'ball');
   await page.getByRole('button', { name: '开始捏', exact: true }).click();
   await ready(page, 'ball');
@@ -181,10 +185,10 @@ test('fillings: inject jam, place it by clicking, wrap it, and squeeze until it 
   expect(whole.sacs.map((q) => q.burst)).toEqual([false]);
   expect(whole.particles).toBe(0);
   await page.keyboard.down('Space');
-  await page.waitForTimeout(3800);
+  await toyTime(page, 3800);
   await shot(page, 'diy2-05-burst');
   await page.keyboard.up('Space');
-  await page.waitForTimeout(1500);
+  await toyTime(page, 1500);
   const after = await stats(page);
   const audio = await page.evaluate(() => window.__crackle.audio());
   await shot(page, 'diy2-06-spilled');

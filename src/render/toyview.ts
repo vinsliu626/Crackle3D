@@ -11,14 +11,42 @@ import { fillerColor, lin, mix } from './patterns';
 import { ShellLayerView } from './shellview';
 import { FluidView, deepColor } from './fluidview';
 import { inRegion } from '../physics/structure';
+import { depthField, insideMaterial, insideUniforms, updateSacs } from './inside';
+import type { InsideUniforms, LookParams } from './sss';
+import { PaintStore } from './paint';
+import { SectionView } from './section';
+import { DecorView } from './decorview';
+import { ToolView } from './toolview';
 import { GFX } from './stage';
 
 const KIND_COUNT = 8;
+/** Texels of the paint volume along the toy's longest side. */
+const PAINT_RES = { low: 72, medium: 104, high: 128, ultra: 144 } as const;
+
+export interface ToyViewOptions {
+  /** Drawn see-through, so the sacs inside can be placed and watched. */
+  xray?: boolean;
+  /** Cut open by an upright plane: where (-1..1) and which way (radians). */
+  section?: { offset: number; turn: number } | null;
+  /** Paint volumes kept between views; layers that are about to be painted get one at once. */
+  paint?: PaintStore; painting?: number[];
+}
 
 export class ToyView {
   readonly group = new THREE.Group();
   private world: ToyState;
   private filler!: THREE.Mesh;
+  /** Cut faces (shares the filler's points). */
+  private cut!: THREE.Mesh;
+  private inside!: InsideUniforms;
+  private topoSeen = 0; private holesSeen = -1;
+  private holes: { mesh: THREE.InstancedMesh; at: { v: number[]; w: number[]; r: number; tile: number }[] } | null = null;
+  private tools!: ToolView;
+  section: SectionView | null = null;
+  private decor: DecorView | null = null;
+  readonly paint: PaintStore;
+  private readonly ownPaint: boolean;
+  private readonly xray: boolean;
 
   private squash!: Float32Array;
   private nodeJ!: Float32Array;
@@ -27,6 +55,11 @@ export class ToyView {
   private shells: ShellLayerView[] = [];
   /** Filling sacs and spilled filling (null when the toy has no fluid). */
   private fluid: FluidView | null = null;
+  /**
+   * A clear core bends the light of what is behind it (high quality). What is itself see-through is missing from that
+   * picture, so a core with fillings is drawn as tinted glass instead: the sacs have to show.
+   */
+  private refracts = false;
   /** Surface colours as made, and how many tets held fluid when they were last tinted. */
   private baseCol!: Float32Array; private fluidTets = -1;
   /** Outermost layer's copy -> tile (face and decals ride on it). */
@@ -47,9 +80,11 @@ export class ToyView {
   private readonly S = new THREE.Vector3();
   private readonly UP = new THREE.Vector3(0, 0, 1);
 
-  /** `xray`: the core is drawn see-through so the sacs inside can be placed and watched (DIY filling step). */
-  constructor(world: ToyState, private readonly xray = false) {
+  constructor(world: ToyState, readonly opts: ToyViewOptions = {}) {
     this.world = world;
+    this.xray = !!opts.xray;
+    this.ownPaint = !opts.paint;
+    this.paint = opts.paint ?? new PaintStore();
     this.build();
   }
 
@@ -58,7 +93,12 @@ export class ToyView {
     this.disposeChildren();
     const w = this.world, A = w.asset, gfx = GFX[w.quality];
     const r = w.recipe, fb = w.filler.base;
-    const nv = A.surface.positions.length / 3;
+    // A cut adds points: the buffers have room for them from the start.
+    const F = w.made.surface, nv = w.vis.length / 3, n0 = F.positions.length / 3;
+    const clip = this.opts.section ? [(this.section = new SectionView(w)).plane] : undefined;
+    if (this.section) { this.section.offset = this.opts.section!.offset; this.section.turn = this.opts.section!.turn; this.group.add(this.section.group); }
+    const vols = this.paint.sync(r.paint, A.bounds, PAINT_RES[w.quality], this.opts.painting);
+    const paintOf = (layer: number): Pick<LookParams, 'paint'> => { const v = vols.get(layer); return v ? { paint: { color: v.texC, finish: v.texF, min: v.min, size: v.size } } : {}; };
 
     // --- Filler ---------------------------------------------------------------------------------
     const g = new THREE.BufferGeometry();
@@ -66,10 +106,10 @@ export class ToyView {
     g.setAttribute('normal', new THREE.BufferAttribute(w.visN, 3).setUsage(THREE.DynamicDrawUsage));
     const col = new Float32Array(nv * 3);
     const c1 = hexRGB(r.filler.color), c2 = hexRGB(r.filler.color2);
-    const P0 = A.surface.positions;
+    const P0 = F.positions;
     // Core regions that reach the surface show their own colour (same test the solver uses per tet).
     const regionCol = r.regions.map((q) => hexRGB(q.color));
-    for (let v = 0; v < nv; v++) {
+    for (let v = 0; v < n0; v++) {
       const x = P0[v * 3], y = P0[v * 3 + 1], z = P0[v * 3 + 2];
       let base = fillerColor(P0.subarray(v * 3, v * 3 + 3), c1, c2, r.filler.swirl);
       for (let k = r.regions.length - 1; k >= 0; k--) if (inRegion(r.regions[k], x, y, z, 0, A.bounds)) { base = regionCol[k]; break; }
@@ -77,17 +117,20 @@ export class ToyView {
       col[v * 3] = c[0]; col[v * 3 + 1] = c[1]; col[v * 3 + 2] = c[2];
     }
     g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    this.baseCol = col.slice(); this.fluidTets = -1;
+    this.baseCol = col.slice(); this.fluidTets = -1; this.nPoints = n0; this.depthOf = depthField(r);
     this.squash = new Float32Array(nv);
     g.setAttribute('aSquash', new THREE.BufferAttribute(this.squash, 1).setUsage(THREE.DynamicDrawUsage));
-    g.setIndex(new THREE.BufferAttribute(A.surface.indices, 1));
-    this.nodeJ = new Float32Array(w.body.n);
-    this.nodeCount = new Float32Array(w.body.n);
-    const T = w.body.tets;
-    for (let t = 0; t < w.body.nT; t++) for (let k = 0; k < 4; k++) this.nodeCount[T[t * 4 + k]]++;
+    const made = new Float32Array(nv * 3);
+    made.set(P0);
+    g.setAttribute('aMade', new THREE.BufferAttribute(made, 3));
+    g.setAttribute('aDepth', new THREE.BufferAttribute(new Float32Array(nv).fill(9), 1));
+    // Room for the triangles of a cut toy (a closed surface has at most two per point).
+    g.setIndex(new THREE.BufferAttribute(new Uint32Array(nv * 6), 1));
+    this.nodeJ = new Float32Array(w.nodes.length / 3);
+    this.nodeCount = new Float32Array(w.nodes.length / 3);
 
     const translucent = fb.translucency;
-    const useTransmission = gfx.transmission && translucent > 0.5 && !this.xray;
+    const useTransmission = this.refracts = gfx.transmission && translucent > 0.5 && !this.xray && !w.fluids.length;
     const fm = new THREE.MeshPhysicalMaterial({
       vertexColors: true, roughness: fb.roughness, metalness: 0,
       sheen: fb.sheen, sheenRoughness: 0.75, sheenColor: new THREE.Color().setRGB(...lin(mix(c1, [1, 1, 1], 0.5))),
@@ -102,27 +145,45 @@ export class ToyView {
     } else if (translucent > 0.5) {
       fm.transparent = true; fm.opacity = 1 - translucent * 0.62;
     }
-    applySSS(fm, { amount: 0.2 + translucent * 0.7, tint: new THREE.Color().setRGB(...lin(mix(c1, [1, 0.6, 0.55], 0.35))), wrap: 0.35 + translucent * 0.4, squash: 0.9 - translucent * 0.6 }, true);
+    if (clip) fm.clippingPlanes = clip;
+    const fmode = r.filler.mode;
+    applySSS(fm, { amount: 0.2 + translucent * 0.7, tint: new THREE.Color().setRGB(...lin(mix(c1, [1, 0.6, 0.55], 0.35))), wrap: 0.35 + translucent * 0.4, squash: 0.9 - translucent * 0.6 }, true, {
+      bounds: A.bounds, ...paintOf(-1),
+      ...(fmode !== 'solid' ? { mode: { mode: fmode, c1: new THREE.Color().setRGB(...lin(c1)), c2: new THREE.Color().setRGB(...lin(c2)) } } : {}),
+    });
 
     this.filler = new THREE.Mesh(g, fm);
     this.filler.castShadow = true; this.filler.receiveShadow = !this.xray;
     this.filler.frustumCulled = false;
     this.filler.renderOrder = 2;
     this.group.add(this.filler);
+    // Cut faces: the same points, their own triangles, and the look of the inside.
+    this.inside = insideUniforms(r, w.filler.porosity);
+    const cg = new THREE.BufferGeometry();
+    for (const [k, a] of Object.entries(g.attributes)) cg.setAttribute(k, a);
+    cg.setIndex(new THREE.BufferAttribute(new Uint32Array((nv - n0) * 6), 1));
+    this.cut = new THREE.Mesh(cg, insideMaterial(w, this.inside));
+    this.cut.visible = false; this.cut.castShadow = this.cut.receiveShadow = true; this.cut.frustumCulled = false; this.cut.renderOrder = 2;
+    this.group.add(this.cut);
+    this.applyTopology();
 
     // --- Shell layers ---------------------------------------------------------------------------
-    this.shells = w.layers.map((L, i) => new ShellLayerView(w, L, i === w.layers.length - 1));
+    this.shells = w.layers.map((L, i) => new ShellLayerView(w, L, i === w.layers.length - 1, { paint: vols.get(i), clip, ghost: this.xray }));
     for (const s of this.shells) for (const m of s.meshes) this.group.add(m);
     // --- Fillings -------------------------------------------------------------------------------
     if (w.fluids.length) {
-      this.fluid = new FluidView(w, this.xray || translucent > 0.5);
+      this.fluid = new FluidView(w, (this.xray || translucent > 0.5) && !this.section);
       this.group.add(this.fluid.group);
     }
     // --- Inclusions -----------------------------------------------------------------------------
     this.buildInclusions();
     // --- Face and accessories -------------------------------------------------------------------
     this.buildFace();
+    this.decor = new DecorView(w, this.section?.plane);
+    this.group.add(this.decor.group);
     // --- Virtual fingers ------------------------------------------------------------------------
+    this.tools = new ToolView(w);
+    this.group.add(this.tools.group);
     const fingerMat = new THREE.MeshPhysicalMaterial({ color: 0xf3c9ff, emissive: 0x6a3d7a, emissiveIntensity: 0.15, roughness: 0.45, sheen: 0.8, sheenColor: new THREE.Color(0xffffff), transparent: true, opacity: 0.55, depthWrite: false });
     const cap = new THREE.CapsuleGeometry(1, 2.2, 10, 20);
     this.padGeo = new THREE.CapsuleGeometry(1, 0.7, 10, 20);
@@ -142,7 +203,7 @@ export class ToyView {
   }
 
   private buildInclusions(): void {
-    const inc = this.world.inc, seen = GFX[this.world.quality].transmission && this.world.filler.base.translucency > 0.5;
+    const inc = this.world.inc, seen = this.refracts;
     const geos: THREE.BufferGeometry[] = [
       new THREE.SphereGeometry(1, 14, 10),                       // bubble
       new THREE.SphereGeometry(1, 12, 9),                        // bead
@@ -188,7 +249,7 @@ export class ToyView {
   private buildFace(): void {
     const w = this.world, A = w.asset, r = w.recipe, mold = getMold(r.mold);
     this.anchors = [];
-    const P = A.surface.positions, nv = P.length / 3;
+    const P = w.made.surface.positions, nv = P.length / 3;
     const B = A.bounds;
     const cx = (B.min[0] + B.max[0]) / 2, cy = (B.min[1] + B.max[1]) / 2;
     const ex = (B.max[0] - B.min[0]) / 2, ey = (B.max[1] - B.min[1]) / 2;
@@ -218,7 +279,7 @@ export class ToyView {
     this.speck = null;
     if (pattern === 'seeds' || pattern === 'galaxy' || pattern === 'rind') {
       const melon = pattern === 'rind', seeds = pattern === 'seeds' || melon, want = melon ? 40 : seeds ? 90 : 120;
-      const SNr = A.surface.normals;
+      const SNr = w.made.surface.normals;
       const verts: number[] = [];
       let k = 0;
       // Even spread: stride through the vertex list with a golden-ratio jitter, skipping the very top.
@@ -318,17 +379,98 @@ export class ToyView {
     }
   }
 
+  /**
+   * The toy was cut (or is whole again): new triangles for the outside and the cut faces; points the cut added take
+   * their made place, and on the outside also the colour, of the points they lie between.
+   */
+  private applyTopology(): void {
+    const w = this.world, A = w.asset, t = w.topo, g = this.filler.geometry, cg = this.cut.geometry;
+    const I = A.surface.indices, outer = t ? t.outer : I.length, idx = g.index!, ci = cg.index!;
+    (idx.array as Uint32Array).set(I.subarray(0, outer)); idx.needsUpdate = true; g.setDrawRange(0, outer);
+    (ci.array as Uint32Array).set(I.subarray(outer)); ci.needsUpdate = true; cg.setDrawRange(0, I.length - outer);
+    this.cut.visible = I.length > outer;
+    this.nodeCount.fill(0);
+    const T = w.body.tets;
+    for (let q = 0; q < w.body.nT * 4; q++) this.nodeCount[T[q]]++;
+    const made = g.getAttribute('aMade') as THREE.BufferAttribute;
+    (made.array as Float32Array).set(A.surface.positions); made.needsUpdate = true;
+    if (t) {
+      const B = this.baseCol, c1 = lin(hexRGB(w.recipe.filler.color)), n0 = t.parents.length / 2;
+      for (let v = 0; v < n0; v++) {
+        const a = t.parents[v * 2], b = t.parents[v * 2 + 1], k = t.mix[v];
+        if (v < this.nPoints) continue;
+        for (let j = 0; j < 3; j++) B[v * 3 + j] = a >= 0 ? B[a * 3 + j] + (B[b * 3 + j] - B[a * 3 + j]) * k : c1[j];
+      }
+      const D = this.depthOf, dp = g.getAttribute('aDepth') as THREE.BufferAttribute, P = A.surface.positions;
+      if (D) { for (let v = this.nPoints; v < n0; v++) (dp.array as Float32Array)[v] = Math.max(0, D(P[v * 3], P[v * 3 + 1], P[v * 3 + 2])); dp.needsUpdate = true; }
+      const col = g.getAttribute('color') as THREE.BufferAttribute;
+      (col.array as Float32Array).set(B); col.needsUpdate = true;
+    }
+    this.fluidTets = -1;
+    this.topoSeen = w.topoVersion; this.holesSeen = -1;
+  }
+  /** Points of the uncut toy. */
+  private nPoints = 0;
+  private depthOf: ((x: number, y: number, z: number) => number) | null = null;
+
+  /** Needle holes sit on the triangle they were made in and move with it. */
+  private updateHoles(): void {
+    const w = this.world;
+    if (this.holesSeen !== w.holesVersion) {
+      this.holesSeen = w.holesVersion;
+      if (this.holes) { this.group.remove(this.holes.mesh); this.holes.mesh.geometry.dispose(); (this.holes.mesh.material as THREE.Material).dispose(); this.holes = null; }
+      if (w.holes.length) {
+        const P = w.asset.surface.positions, I = w.asset.surface.indices, top = w.layers[w.layers.length - 1].asset;
+        const at = w.holes.map((q) => {
+          // The corners nearest to the hole (the mesh may have been cut since it was made).
+          let best = Infinity, v = [0, 0, 0];
+          for (let t = 0; t < I.length; t += 3) {
+            let s = 0;
+            for (let j = 0; j < 3; j++) { const o = I[t + j] * 3; s += Math.hypot(P[o] - q.x, P[o + 1] - q.y, P[o + 2] - q.z); }
+            if (s < best) { best = s; v = [I[t], I[t + 1], I[t + 2]]; }
+          }
+          const d = v.map((i) => 1 / (0.002 + Math.hypot(P[i * 3] - q.x, P[i * 3 + 1] - q.y, P[i * 3 + 2] - q.z))), sum = d[0] + d[1] + d[2];
+          return { v, w: d.map((k) => k / sum), r: q.r, tile: v[0] < top.tileOfVert.length ? top.tileOfVert[v[0]] : -1 };
+        });
+        const geo = new THREE.SphereGeometry(1, 16, 8).scale(1, 1, 0.12);
+        const mesh = new THREE.InstancedMesh(geo, new THREE.MeshStandardMaterial({ color: 0x4a2a30, roughness: 0.9 }), at.length);
+        mesh.frustumCulled = false; mesh.renderOrder = 3.6;
+        this.group.add(mesh);
+        this.holes = { mesh, at };
+      }
+    }
+    const H = this.holes;
+    if (!H) return;
+    const X = w.vis, N = w.visN, L = w.layers[w.layers.length - 1];
+    H.at.forEach((q, i) => {
+      const p = this.V.set(0, 0, 0), n = this.S.set(0, 0, 0);
+      for (let j = 0; j < 3; j++) { const o = q.v[j] * 3, k = q.w[j]; p.x += X[o] * k; p.y += X[o + 1] * k; p.z += X[o + 2] * k; n.x += N[o] * k; n.y += N[o + 1] * k; n.z += N[o + 2] * k; }
+      n.normalize();
+      let lift = 0.001;
+      if (q.tile >= 0) for (const l of w.layers) { const t = l === L ? q.tile : l.asset.tileOfVert[q.v[0]]; if (l.real && t >= 0 && l.shell.coated[t] && l.shell.attached[t]) lift += l.shell.thick[t]; }
+      this.Q.setFromUnitVectors(this.UP, n);
+      p.addScaledVector(n, lift);
+      H.mesh.setMatrixAt(i, this.M.compose(p, this.Q, this.S.setScalar(q.r * 1.15)));
+    });
+    H.mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  /** Lays a new dab without rebuilding anything (the recipe's list already has it). */
+  repaint(): void { this.paint.sync(this.world.recipe.paint, this.world.asset.bounds, PAINT_RES[this.world.quality], this.opts.painting); }
+
   /** Copies simulation state into the GPU buffers. Call once per rendered frame. */
   update(): void {
     const w = this.world, A = w.asset;
+    if (w.topoVersion !== this.topoSeen) this.applyTopology();
     // Compression shading: per-node volume ratio, interpolated with the visual embedding.
     const J = w.body.J, T = w.body.tets, nj = this.nodeJ;
     nj.fill(0);
     for (let t = 0; t < w.body.nT; t++) { const j = J[t]; for (let k = 0; k < 4; k++) nj[T[t * 4 + k]] += j; }
     for (let i = 0; i < nj.length; i++) nj[i] /= Math.max(1, this.nodeCount[i]);
     const E = A.visEmbed, sq = this.squash;
-    for (let v = 0; v < sq.length; v++) {
+    for (let v = 0; v < w.visCount; v++) {
       const t = E.tet[v] * 4, o = v * 4;
+      if (o >= E.w.length) { sq[v] = 1 - (nj[T[t]] + nj[T[t + 1]] + nj[T[t + 2]] + nj[T[t + 3]]) / 4; continue; }
       const j = E.w[o] * nj[T[t]] + E.w[o + 1] * nj[T[t + 1]] + E.w[o + 2] * nj[T[t + 2]] + E.w[o + 3] * nj[T[t + 3]];
       sq[v] = 1 - j;
     }
@@ -338,7 +480,11 @@ export class ToyView {
     fg.getAttribute('aSquash').needsUpdate = true;
 
     if (w.hasShell) for (const s of this.shells) s.update();
-    if (this.fluid) { this.updateWound(); this.fluid.update(); }
+    if (this.fluid) { this.updateWound(); this.fluid.update(); if (this.cut.visible) updateSacs(this.inside, w); }
+    this.updateHoles();
+    this.section?.update(w.center());
+    this.tools.update();
+    this.decor?.update();
     this.updateInclusions();
     this.updateAnchors();
     this.updateSpecks();
@@ -355,7 +501,7 @@ export class ToyView {
     const attr = this.filler.geometry.getAttribute('color') as THREE.BufferAttribute, C = attr.array as Float32Array, E = w.asset.visEmbed;
     C.set(this.baseCol);
     const F = w.fluids, cols = F.map((f) => deepColor(f.color));
-    for (let v = 0; v < E.tet.length; v++) {
+    for (let v = 0; v < Math.min(w.visCount, E.tet.length); v++) {
       const c = comp[E.tet[v]];
       // Only sacs: a fluid core has its own colour everywhere already.
       if (c < 0 || F[c].capsule < 0) continue;
@@ -376,6 +522,8 @@ export class ToyView {
         let s = inc.scale[i];
         if (inc.popped[i]) s *= Math.max(0, 1 - (w.time - inc.popAt[i]) / 0.12);
         this.V.set(inc.pos[i * 3], inc.pos[i * 3 + 1], inc.pos[i * 3 + 2]);
+        // What the section took away took these along.
+        if (this.section && this.section.plane.distanceToPoint(this.V) < 0) s = 0;
         this.Q.setFromAxisAngle(this.UP, inc.rot[i]).premultiply(this.Q2);
         this.S.setScalar(Math.max(1e-5, s));
         this.M.compose(this.V, this.Q, this.S);
@@ -420,8 +568,8 @@ export class ToyView {
     const w = this.world;
     for (let i = 0; i < this.fingers.length; i++) {
       const c = w.contactors[i], m = this.fingers[i];
-      m.visible = c.active;
-      if (!c.active) continue;
+      m.visible = c.active && !c.hidden && w.tool?.kind !== 'extrude';
+      if (!m.visible) continue;
       let ax = -c.dirX, ay = -c.dirY, az = -c.dirZ;
       if (ax * ax + ay * ay + az * az < 0.5) { ax = 0; ay = 1; az = 0; }
       // Side pads (two-sided squeeze) push horizontally: draw them as fingers coming down from above-outside,
@@ -441,13 +589,18 @@ export class ToyView {
     }
     for (let i = 0; i < this.pinchMarks.length; i++) {
       const g = w.grabs[i], m = this.pinchMarks[i];
-      m.visible = g.active;
-      if (g.active) m.position.set(g.tx, g.ty, g.tz);
+      // Twisting hands and peeling fingers have their own models.
+      m.visible = g.active && !w.tool;
+      if (m.visible) m.position.set(g.tx, g.ty, g.tz);
     }
   }
 
   private disposeChildren(): void {
     if (this.fluid) { this.group.remove(this.fluid.group); this.fluid.dispose(); this.fluid = null; }
+    this.tools?.dispose();
+    this.decor?.dispose(); this.decor = null;
+    this.section?.dispose(); this.section = null; this.holes = null;
+    if (this.ownPaint) this.paint.clear();
     this.group.traverse((o) => {
       const m = o as THREE.Mesh;
       if (m.isMesh) {

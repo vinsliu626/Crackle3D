@@ -20,7 +20,13 @@ export interface Fragment {
   /** Time since the piece last touched anything; impacts need real air time first. */
   air: number; touched: boolean;
   stuckNode: number; stuckTet: number; stuckOff: Float64Array; stuckQ: Float64Array;
+  /** Between the player's fingers or tweezers (moved by the tool, not by physics). */
+  held: boolean;
+  /** Material code for its sounds (see Shell). */
+  mat: number;
 }
+
+const DIR = new Float64Array(3);
 
 export class FragmentSystem {
   list: Fragment[] = [];
@@ -36,6 +42,22 @@ export class FragmentSystem {
   /** Set by the world: physics surface node -> exposed (no attached shell above). */
   exposedNode: ((node: number) => boolean) | null = null;
 
+  /** The loose piece nearest to a ray, within `reach` of it, or null. */
+  pick(ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, reach: number, maxT: number): Fragment | null {
+    let best: Fragment | null = null, bt = maxT;
+    for (const f of this.list) {
+      const px = f.pos[0] - ox, py = f.pos[1] - oy, pz = f.pos[2] - oz, t = px * dx + py * dy + pz * dz;
+      if (t <= 0 || t >= bt) continue;
+      if (Math.hypot(px - dx * t, py - dy * t, pz - dz * t) < Math.max(reach, f.radius * 0.8)) { best = f; bt = t; }
+    }
+    return best;
+  }
+  /** Takes a piece in hand, or lets it go with the hand's speed. */
+  hold(f: Fragment, on: boolean, vx = 0, vy = 0, vz = 0): void {
+    f.held = on; f.sleeping = false; f.still = 0; f.stuckNode = f.stuckTet = -1; f.air = 1;
+    f.v[0] = vx; f.v[1] = vy; f.v[2] = vz; f.w.fill(0);
+  }
+
   /** Seeded random source: the same play produces the same pieces (replays, tests). Re-seeded on clear. */
   private seed = 0x9e3779b9;
   private rand(): number {
@@ -48,7 +70,7 @@ export class FragmentSystem {
   clear(): void { this.list.length = 0; this.seed = 0x9e3779b9; }
 
   create(tiles: number[], copies: number[], top: Float32Array, bot: Float32Array, nrm: Float32Array,
-    vx: number, vy: number, vz: number, kick: number, density: number, thickness: number, tileArea: number, layer = 0): Fragment {
+    vx: number, vy: number, vz: number, kick: number, density: number, thickness: number, tileArea: number, layer = 0, mat = layer): Fragment {
     const n = copies.length;
     let cx = 0, cy = 0, cz = 0;
     for (const c of copies) { cx += top[c * 3] + bot[c * 3]; cy += top[c * 3 + 1] + bot[c * 3 + 1]; cz += top[c * 3 + 2] + bot[c * 3 + 2]; }
@@ -99,12 +121,12 @@ export class FragmentSystem {
     }
     const nl = Math.hypot(nx, ny, nz) || 1;
     const f: Fragment = {
-      id: this.nextId++, tiles, copies, layer, localTop, localBot, localN, pts: new Float32Array(pts),
+      id: this.nextId++, tiles, copies, layer, mat, localTop, localBot, localN, pts: new Float32Array(pts),
       pos: new Float64Array([cx, cy, cz]), q: new Float64Array([0, 0, 0, 1]),
       v: new Float64Array([vx + (nx / nl) * kick, vy + (ny / nl) * kick + kick * 0.4, vz + (nz / nl) * kick]),
       w: new Float64Array([(this.rand() - 0.5) * 6 * kick, (this.rand() - 0.5) * 6 * kick, (this.rand() - 0.5) * 6 * kick]),
       invMass: 1 / mass, invI, radius: r, area, sleeping: false, still: 0, age: 0, lastImpact: -1, air: 1, touched: false,
-      stuckNode: -1, stuckTet: -1, stuckOff: new Float64Array(3), stuckQ: new Float64Array(4),
+      stuckNode: -1, stuckTet: -1, stuckOff: new Float64Array(3), stuckQ: new Float64Array(4), held: false,
     };
     this.list.push(f);
     this.enforceBudget();
@@ -113,12 +135,12 @@ export class FragmentSystem {
 
   private enforceBudget(): void {
     let active = 0;
-    for (const f of this.list) if (!f.sleeping && f.stuckNode < 0) active++;
+    for (const f of this.list) if (!f.sleeping && !f.held && f.stuckNode < 0) active++;
     if (active <= this.maxActive) return;
     // Put the oldest moving fragments to sleep where they are; they stay rendered.
     for (const f of this.list) {
       if (active <= this.maxActive) break;
-      if (!f.sleeping && f.stuckNode < 0) { f.sleeping = true; f.v.fill(0); f.w.fill(0); active--; }
+      if (!f.sleeping && !f.held && f.stuckNode < 0) { f.sleeping = true; f.v.fill(0); f.w.fill(0); active--; }
     }
   }
 
@@ -128,6 +150,7 @@ export class FragmentSystem {
     const sub = 3, h = dt / sub;
     for (const f of this.list) {
       f.age += dt;
+      if (f.held) continue;
       if (f.stuckNode >= 0) { this.followStuck(f, body); this.fingerUnstick(f, contactors); this.tableUnstick(f, body); continue; }
       if (f.sleeping) { if (this.disturbed(f, contactors, body)) { f.sleeping = false; f.still = 0; } else continue; }
       for (let s = 0; s < sub; s++) this.integrate(f, h, body, contactors, events, time);
@@ -173,6 +196,11 @@ export class FragmentSystem {
       // Fingers
       for (const c of contactors) {
         if (!c.active) continue;
+        if (c.shape) {
+          const d = c.dist(wx, wy, wz, DIR);
+          if (d < c.radius) this.contact(f, rx, ry, rz, DIR[0], DIR[1], DIR[2], c.radius - d, 3, events, time, wx, wy, wz);
+          continue;
+        }
         const dx = wx - c.cx, dy = wy - c.cy, dz = wz - c.cz, d = Math.hypot(dx, dy, dz);
         if (d < c.radius && d > 1e-6) this.contact(f, rx, ry, rz, dx / d, dy / d, dz / d, c.radius - d, 3, events, time, wx, wy, wz);
       }
@@ -201,7 +229,7 @@ export class FragmentSystem {
     // A real impact: the piece was airborne and closes fast; resting contact and jitter stay silent.
     if (surface !== 3 && wasAir > 0.035 && -vn > 1.1 && time - f.lastImpact > 0.08) {
       f.lastImpact = time;
-      events.emit('FragmentImpact', wx, wy, wz, Math.min(1, (vn * vn) / 40), f.radius, -vn, surface === 1 ? 1 : 0, f.layer);
+      events.emit('FragmentImpact', wx, wy, wz, Math.min(1, (vn * vn) / 40), f.radius, -vn, surface === 1 ? 1 : 0, f.mat);
     }
     const Iw = this.worldInvI(f);
     // r x n

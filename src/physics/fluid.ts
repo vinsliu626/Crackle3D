@@ -41,24 +41,35 @@ export const FLUID = {
   exits: 3,
 } as const;
 
+/** Fluid passes a cut whose faces are this far apart. */
+const CUT_OPEN = 0.025;
+const HOLE = -2;
+/** A needle hole passes this much of what a torn opening does. */
+const HOLE_FLOW = 0.45;
+
 /** Is every shell layer open at this rest-space surface point? `cache` keeps the per-layer lookups of one exit. */
 export type ShellGate = (x: number, y: number, z: number, cache: Int32Array) => boolean;
 /** Nearest rest-space surface point where every layer is open (where seeping fluid heads), or null. */
 export type OpeningFinder = (x: number, y: number, z: number) => [number, number, number] | null;
 
-interface Exit { tet: number; a: number; b: number; c: number; rest: [number, number, number]; cache: Int32Array; open: boolean }
+/** A boundary face (`k`, opposite that corner of `tet`) that fluid can leave through; `twin`: a cut face, and the face it was joined to (HOLE: where a needle went in). */
+interface Exit { tet: number; k: number; rest: [number, number, number]; cache: Int32Array; open: boolean; twin: number }
 
 /** One layer of fluid draining through a sac (a double sac drains its outer filling first, then the inner one). */
-interface Content { comp: number; liquid: number; gas: number }
+interface Content { comp: number; liquid: number; gas: number; /** How much it was made with. */ made: number }
 
 export interface SacState {
   def: Compartment;
+  /** Index in `sacs`, and the compartment it was made as (the parts of a sac that was cut in two share it). */
   id: number;
+  comp: number;
   group: VolumeGroup;
   /** Rest volume of its original tets. */
   v0: number;
   liquid0: number;
-  /** What is in it, in draining order. */
+  /** Liquid and gas it was made with, those of sacs merged into it included. */
+  start: number;
+  /** What is in it, what lies nearest to the way out first (see nextOut). */
   contents: Content[];
   burst: boolean;
   /** Merged into another sac (its fluid now drains through that one). */
@@ -78,6 +89,16 @@ export interface SacState {
   pending: number;
   seekT: number;
   seek: [number, number, number] | null;
+}
+
+/** Two fillings that have run together: the one next to the hole gets a head start, then both come out side by side. */
+function nextOut(list: Content[]): Content | null {
+  let best: Content | null = null, least = Infinity;
+  list.forEach((c, i) => {
+    const now = c.liquid + c.gas, gone = 1 - now / Math.max(1e-9, c.made) + 0.2 * i;
+    if (now > 1e-7 && gone < least) { least = gone; best = c; }
+  });
+  return best;
 }
 
 export interface FluidStats { outflow: number; slosh: number; sacLoad: number }
@@ -118,6 +139,8 @@ export class FluidSystem {
   private impacts: { x: number; y: number; z: number; e: number; s: number; m: number; surf: number }[] = [];
   /** Original material and comp of every tet the tears changed (restored by reset). */
   private changed = new Map<number, [number, number]>();
+  /** Sac each tet belongs to (-1: solid). */
+  private sacOf = new Int16Array(0);
 
   constructor(
     private body: SoftBody,
@@ -160,6 +183,7 @@ export class FluidSystem {
   private build(): void {
     const body = this.body, S = this.structure;
     body.groups = [];
+    this.sacOf = new Int16Array(S.comp);
     this.sacs = S.comps.map((c, id) => {
       const g = new VolumeGroup();
       g.setTets(c.tets, body.tets);
@@ -170,7 +194,7 @@ export class FluidSystem {
       for (const t of c.tets) body.setTetLambda(t, mat.mu * FLUID.tetLambda);
       body.groups.push(g);
       const sac: SacState = {
-        def: c, id, group: g, v0, liquid0: liquid, contents: [{ comp: id, liquid, gas }], burst: false, into: -1,
+        def: c, id, comp: id, group: g, v0, liquid0: liquid, start: liquid + gas, contents: [{ comp: id, liquid, gas, made: liquid + gas }], burst: false, into: -1,
         tets: new Set(c.tets), torn: [], tip: -1, exits: [], grow: 0, P: 0, Prest: NaN, burstP: f.burstP, out: 0, pending: 0, seekT: 0, seek: null,
       };
       this.setTarget(sac);
@@ -196,6 +220,101 @@ export class FluidSystem {
     this.build();
   }
 
+  /**
+   * A cut opened these tet faces (in facing pairs): sacs it went through burst and drain there, and a sac that no
+   * longer hangs together becomes one sac per part, each with its share of the filling.
+   */
+  openFaces(list: ArrayLike<number>, bus: EventBus): void {
+    if (!this.sacs.length) return;
+    const hit = new Set<SacState>();
+    for (let i = 0; i < list.length; i++) {
+      const q = list[i], t = q >> 2;
+      if (this.sacOf[t] < 0) continue;
+      const s = this.rootOf(this.sacOf[t]);
+      s.exits.push(this.exit(t, q & 3));
+      hit.add(s);
+    }
+    const nbr = this.asset.tetNbr;
+    for (const s of hit) {
+      if (!s.burst) {
+        s.burst = true;
+        const c = this.centroid(s.exits[s.exits.length - 1].tet);
+        bus.emit('SacBurst', c[0], c[1], c[2], Math.min(1, 0.4 + s.P * 0.6), s.v0, 0, 0, s.comp);
+      }
+      const left = new Set(s.tets), parts: number[][] = [];
+      for (const t0 of s.tets) {
+        if (!left.delete(t0)) continue;
+        const part = [t0];
+        for (let i = 0; i < part.length; i++) for (let k = 0; k < 4; k++) { const u = nbr[part[i] * 4 + k]; if (u >= 0 && left.delete(u)) part.push(u); }
+        parts.push(part);
+      }
+      if (parts.length < 2) continue;
+      parts.sort((a, b) => b.length - a.length);
+      const vol = parts.map((p) => Math.max(1e-6, this.restVolume(p))), tot = vol.reduce((a, b) => a + b, 0);
+      const whole = s.contents, v0 = s.v0, liquid0 = s.liquid0, start = s.start, exits = s.exits;
+      parts.forEach((part, i) => {
+        const f = vol[i] / tot, own = new Set(part);
+        const q: SacState = i === 0 ? s : { ...s, id: this.sacs.length, group: new VolumeGroup(), torn: s.torn.filter((t) => own.has(t)), out: 0, pending: 0 };
+        q.tets = own; q.v0 = v0 * f; q.liquid0 = liquid0 * f; q.start = start * f;
+        q.contents = whole.map((c) => ({ comp: c.comp, liquid: c.liquid * f, gas: c.gas * f, made: c.made * f }));
+        q.exits = exits.filter((e) => own.has(e.tet));
+        if (i > 0) { this.sacs.push(q); this.body.groups.push(q.group); for (const t of part) this.sacOf[t] = q.id; }
+        this.setTarget(q);
+      });
+    }
+    // The cut gave some tets new nodes.
+    for (const s of this.sacs) if (s.into < 0) s.group.setTets([...s.tets], this.body.tets);
+  }
+
+  /**
+   * A needle's tip is in tet `t`. `path` collects the solid tets it came through since the surface; when it reaches a
+   * sac, the sac bursts and the way the needle came in becomes its leak.
+   */
+  puncture(t: number, path: number[], bus: EventBus): void {
+    if (!this.sacs.length || t >= this.sacOf.length) return;
+    if (this.sacOf[t] < 0) { path.push(t); return; }
+    const s = this.rootOf(this.sacOf[t]);
+    if (!path.length) return;
+    if (!s.burst) {
+      s.burst = true;
+      const c = this.centroid(t);
+      bus.emit('SacBurst', c[0], c[1], c[2], Math.min(1, 0.35 + s.P * 0.5), s.v0, 0, 0, s.comp);
+    }
+    const n = s.exits.length;
+    for (const u of path) if (this.sacOf[u] < 0) this.addTet(s, u, bus);
+    for (let i = n; i < s.exits.length; i++) if (s.exits[i].twin < 0) s.exits[i].twin = HOLE;
+    path.length = 0;
+  }
+
+  /** An edge moving at (vx, vy, vz) takes the filling it touches along, also what stuck to the toy. */
+  scrape(c: { dist(x: number, y: number, z: number): number; radius: number }, vx: number, vy: number, vz: number): number {
+    const P = this.spill;
+    let n = 0;
+    for (let i = 0; i < P.n; i++) {
+      const o = i * 3;
+      if (c.dist(P.x[o], P.x[o + 1], P.x[o + 2]) > c.radius + this.radius * 1.6) continue;
+      P.stuck[i] = -1; n++;
+      P.v[o] = vx; P.v[o + 1] = vy + 0.3; P.v[o + 2] = vz;
+    }
+    return n;
+  }
+
+  private rootOf(id: number): SacState { let s = this.sacs[id]; while (s.into >= 0) s = this.sacs[s.into]; return s; }
+
+  private exit(t: number, k: number): Exit {
+    const T = this.body.tets, r = this.asset.tet.nodes, f = [0, 1, 2, 3].filter((q) => q !== k).map((q) => T[t * 4 + q]);
+    const rest: [number, number, number] = [0, 1, 2].map((d) => (r[f[0] * 3 + d] + r[f[1] * 3 + d] + r[f[2] * 3 + d]) / 3) as [number, number, number];
+    return { tet: t, k, rest, cache: new Int32Array(8).fill(-1), open: false, twin: this.asset.cutTwin ? this.asset.cutTwin[t * 4 + k] : -1 };
+  }
+
+  /** Middle of a tet face now. */
+  private faceMid(q: number): [number, number, number] {
+    const T = this.body.tets, x = this.body.x, t = q >> 2, k = q & 3;
+    let a = 0, b = 0, c = 0;
+    for (let j = 0; j < 4; j++) if (j !== k) { const o = T[t * 4 + j] * 3; a += x[o]; b += x[o + 1]; c += x[o + 2]; }
+    return [a / 3, b / 3, c / 3];
+  }
+
   private rand(): number {
     let t = (this.seed += 0x6d2b79f5);
     t = Math.imul(t ^ (t >>> 15), t | 1);
@@ -213,8 +332,9 @@ export class FluidSystem {
       const rise = s.P - s.Prest;
       load = Math.max(load, s.burst ? 0 : Math.max(0, rise) / Math.max(1e-3, s.burstP));
       if (!s.burst && rise > s.burstP) this.rupture(s, bus);
-      if (s.burst) {
+      if (s.burst && s.into < 0) {
         this.tear(s, dt, bus);
+        if (s.into >= 0) continue;
         this.drain(s, dt, bus);
         outflow += s.out;
       }
@@ -225,8 +345,8 @@ export class FluidSystem {
     if (this.spill.n) this.particles(dt, bus, time);
   }
 
-  /** The wall tears at its most stretched tet next to the sac. */
-  private rupture(s: SacState, bus: EventBus): void {
+  /** The most stretched tet next to the sac. */
+  private weakest(s: SacState): number {
     const nbr = this.asset.tetNbr;
     let best = -1, bestS = -Infinity;
     for (const t of s.tets) for (let k = 0; k < 4; k++) {
@@ -235,9 +355,15 @@ export class FluidSystem {
       const st = this.stretch(u);
       if (st > bestS) { bestS = st; best = u; }
     }
+    return best;
+  }
+
+  /** The wall tears there. */
+  private rupture(s: SacState, bus: EventBus): void {
+    const best = this.weakest(s);
     s.burst = true;
     const c = this.centroid(best >= 0 ? best : s.def.tets[0]);
-    bus.emit('SacBurst', c[0], c[1], c[2], Math.min(1, 0.4 + s.P * 0.6), s.v0, 0, 0, s.id);
+    bus.emit('SacBurst', c[0], c[1], c[2], Math.min(1, 0.4 + s.P * 0.6), s.v0, 0, 0, s.comp);
     if (best >= 0) this.addTet(s, best, bus);
   }
 
@@ -263,36 +389,39 @@ export class FluidSystem {
 
   /** A tet joins the sac: it now holds fluid (or the tear reached another sac, which merges in). */
   private addTet(s: SacState, t: number, bus: EventBus): void {
-    const S = this.structure, other = S.comp[t];
-    if (other >= 0 && other !== s.id) { this.merge(s, other); return; }
+    const S = this.structure, other = this.sacOf[t];
+    if (other >= 0 && other !== s.id) {
+      // Into the sac around or beside it: the two fillings are one now, but if that sac's own wall is whole it still holds.
+      const o = this.rootOf(other);
+      if (!o.burst && !s.exits.length) this.merge(o, s.id); else this.merge(s, other);
+      return;
+    }
     if (!this.changed.has(t)) this.changed.set(t, [S.tetMat[t], S.comp[t]]);
     const mat = S.mats[s.def.mat];
     this.body.setTetMaterial(t, s.def.mat, mat.mu * FLUID.tetLambda);
-    S.comp[t] = s.id;
+    S.comp[t] = s.comp; this.sacOf[t] = s.id;
     s.tets.add(t);
     s.torn.push(t);
     s.tip = t;
     s.group.setTets([...s.tets], this.body.tets);
     // A tet on the surface is a possible exit (one per boundary face).
-    const nbr = this.asset.tetNbr, T = this.body.tets;
-    for (let k = 0; k < 4; k++) if (nbr[t * 4 + k] < 0) {
-      const f = [0, 1, 2, 3].filter((q) => q !== k).map((q) => T[t * 4 + q]);
-      const r = this.asset.tet.nodes;
-      const rest: [number, number, number] = [0, 1, 2].map((d) => (r[f[0] * 3 + d] + r[f[1] * 3 + d] + r[f[2] * 3 + d]) / 3) as [number, number, number];
-      s.exits.push({ tet: t, a: f[0], b: f[1], c: f[2], rest, cache: new Int32Array(8).fill(-1), open: false });
-    }
+    const nbr = this.asset.tetNbr;
+    for (let k = 0; k < 4; k++) if (nbr[t * 4 + k] < 0) s.exits.push(this.exit(t, k));
     const c = this.centroid(t);
-    bus.emit('CoreTear', c[0], c[1], c[2], Math.min(1, 0.2 + 0.3 * s.P), 0, 0, 0, s.id);
+    bus.emit('CoreTear', c[0], c[1], c[2], Math.min(1, 0.2 + 0.3 * s.P), 0, 0, 0, s.comp);
   }
 
-  /** Two sacs joined by a tear: one cavity, the contents keep their order (this sac's first). */
+  /** Two sacs joined by a tear: one cavity from now on, `s`; what was in it leaves first. */
   private merge(s: SacState, other: number): void {
-    const o = this.sacs[other];
-    const root = o.into >= 0 ? this.sacs[o.into] : o;
+    const root = this.rootOf(other);
     if (root === s) return;
     root.into = s.id;
     root.group.on = false;
     for (const t of root.tets) s.tets.add(t);
+    s.v0 += root.v0; s.liquid0 += root.liquid0; s.start += root.start;
+    root.v0 = root.liquid0 = root.start = 0;
+    s.torn.push(...root.torn);
+    if (s.tip < 0) s.tip = root.tip;
     s.contents.push(...root.contents);
     root.contents = [];
     s.exits.push(...root.exits);
@@ -319,9 +448,10 @@ export class FluidSystem {
         if (!s.seek) return;
         for (const t of s.torn) for (let k = 0; k < 4; k++) {
           const u = nbr[t * 4 + k];
-          if (u < 0 || s.tets.has(u) || !this.isSurfaceTet(u)) continue;
+          if (u < 0 || s.tets.has(u)) continue;
           const c = this.centroid(u, true);
-          const d = Math.hypot(c[0] - s.seek[0], c[1] - s.seek[1], c[2] - s.seek[2]);
+          // Along the surface where it can: tets there often touch each other only through one below them.
+          const d = Math.hypot(c[0] - s.seek[0], c[1] - s.seek[1], c[2] - s.seek[2]) + (this.isSurfaceTet(u) ? 0 : 0.08 + 0.5 * depth[u]);
           if (d < score) { score = d; next = u; }
         }
       } else {
@@ -336,9 +466,12 @@ export class FluidSystem {
           }
           if (next >= 0) break;
         }
+        // The tear has come out inside the cavity (between two sacs that are one now): the wall gives somewhere else.
+        if (next < 0) next = this.weakest(s);
       }
       if (next < 0) return;
       this.addTet(s, next, bus);
+      if (s.into >= 0) return;
     }
   }
 
@@ -350,15 +483,22 @@ export class FluidSystem {
   /** Fluid leaves through open exits; the sac's target volume drops by what left. */
   private drain(s: SacState, dt: number, bus: EventBus): void {
     s.out = 0;
-    let open = 0;
-    for (const e of s.exits) { e.open = this.gate(e.rest[0], e.rest[1], e.rest[2], e.cache); if (e.open) open++; }
+    let open = 0, wide = 0;
+    for (const e of s.exits) {
+      if (e.twin >= 0) {
+        // Through a cut: once its two faces have parted.
+        const a = this.faceMid(e.tet * 4 + e.k), b = this.faceMid(e.twin);
+        e.open = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) > CUT_OPEN;
+      } else e.open = e.twin === HOLE || this.gate(e.rest[0], e.rest[1], e.rest[2], e.cache);
+      if (e.open) { open++; wide += e.twin === HOLE ? HOLE_FLOW : 1; }
+    }
     if (!open) return;
-    const head = s.contents.find((c) => c.liquid + c.gas > 1e-7);
+    const head = nextOut(s.contents);
     if (!head) return;
     const f = this.structure.comps[head.comp].fill;
     const drive = s.P - f.yieldP;
     if (drive <= 0) return;
-    const rate = FLUID.outflow * Math.max(f.gas ? 1 : 0, f.conduct) * drive * s.v0 * Math.min(open, FLUID.exits);
+    const rate = FLUID.outflow * Math.max(f.gas ? 1 : 0, f.conduct) * drive * s.v0 * Math.min(wide, FLUID.exits);
     let dv = Math.min(head.liquid + head.gas, rate * dt);
     // Gas leaves first (and makes no particles); liquid becomes particles.
     const g = Math.min(head.gas, dv);
@@ -371,7 +511,7 @@ export class FluidSystem {
       s.pending += l;
       const e = this.nextExit(s, open);
       const x = this.body.x;
-      const pa = e.a * 3, pb = e.b * 3, pc = e.c * 3;
+      const [pa, pb, pc] = [0, 1, 2, 3].filter((q) => q !== e.k).map((q) => this.body.tets[e.tet * 4 + q] * 3);
       const cx = (x[pa] + x[pb] + x[pc]) / 3, cy = (x[pa + 1] + x[pb + 1] + x[pc + 1]) / 3, cz = (x[pa + 2] + x[pb + 2] + x[pc + 2]) / 3;
       // Outward normal of the exit face (away from its tet's centroid).
       const ux = x[pb] - x[pa], uy = x[pb + 1] - x[pa + 1], uz = x[pb + 2] - x[pa + 2];
@@ -488,6 +628,11 @@ export class FluidSystem {
     const x = this.spill.x, o = i * 3;
     for (const c of this.body.contactors) {
       if (!c.active) continue;
+      if (c.shape) {
+        const d = c.dist(x[o], x[o + 1], x[o + 2], this.fdir), R = c.radius + r;
+        if (d < R) { const k = Math.min(R - d, 0.6 * r); x[o] += this.fdir[0] * k; x[o + 1] += this.fdir[1] * k; x[o + 2] += this.fdir[2] * k; }
+        continue;
+      }
       const dx = x[o] - c.cx, dy = x[o + 1] - c.cy, dz = x[o + 2] - c.cz, R = c.radius + r;
       const d2 = dx * dx + dy * dy + dz * dz;
       if (d2 >= R * R || d2 < 1e-10) continue;
@@ -499,7 +644,7 @@ export class FluidSystem {
 
   /** Physics surface triangles in a uniform grid (current positions). */
   private surfaceGrid(): void {
-    const S = this.asset.tet.surface, x = this.body.x, G = this.triGrid;
+    const S = this.body.surf, x = this.body.x, G = this.triGrid;
     G.clear();
     // A particle looks only into its own cell, so triangles are filed with its reach (coating and radius) added.
     const c = 0.25, m = this.radius + 0.07;
@@ -519,7 +664,7 @@ export class FluidSystem {
 
   /** Pushes a particle out of the toy along the nearest surface triangle; slow sticky particles stick. */
   private toy(i: number, r: number, first: boolean): void {
-    const P = this.spill, p = P.x, o = i * 3, S = this.asset.tet.surface, x = this.body.x, c = 0.25;
+    const P = this.spill, p = P.x, o = i * 3, S = this.body.surf, x = this.body.x, c = 0.25;
     const key = ((Math.floor(p[o] / c) + 512) * 1024 + (Math.floor(p[o + 1] / c) + 512)) * 1024 + (Math.floor(p[o + 2] / c) + 512);
     const list = this.triGrid.get(key);
     if (!list) return;
@@ -568,13 +713,14 @@ export class FluidSystem {
 
   /** Corner, edges and unit normal of a surface triangle (current positions) into this.tf. */
   private frame(t: number): Float64Array {
-    const S = this.asset.tet.surface, x = this.body.x, F = this.tf, a = S[t] * 3, b = S[t + 1] * 3, d = S[t + 2] * 3;
+    const S = this.body.surf, x = this.body.x, F = this.tf, a = S[t] * 3, b = S[t + 1] * 3, d = S[t + 2] * 3;
     for (let k = 0; k < 3; k++) { F[k] = x[a + k]; F[3 + k] = x[b + k] - x[a + k]; F[6 + k] = x[d + k] - x[a + k]; }
     const nx = F[4] * F[8] - F[5] * F[7], ny = F[5] * F[6] - F[3] * F[8], nz = F[3] * F[7] - F[4] * F[6], l = Math.hypot(nx, ny, nz) || 1;
     F[9] = nx / l; F[10] = ny / l; F[11] = nz / l;
     return F;
   }
   private readonly tf = new Float64Array(12);
+  private readonly fdir = new Float64Array(3);
 
   /** Moves a stuck particle with its triangle, `creep` further downhill; off the triangle's edge it comes loose. */
   private ride(i: number, creep: number): void {
@@ -652,8 +798,7 @@ export class FluidSystem {
     let now = 0, start = 0;
     for (const s of this.sacs) {
       for (const c of s.contents) now += c.liquid + c.gas;
-      const f = s.def.fill;
-      start += s.liquid0 + s.v0 * (1 - (f.gas ? 0 : f.fill)) * f.overfill;
+      start += s.start;
     }
     return Math.max(0, start - now);
   }
@@ -666,14 +811,19 @@ export class FluidSystem {
     }));
   }
 
+  /** How much is left of what a sac brought into the one it runs into. */
+  private share(s: SacState): number {
+    const c = this.rootOf(s.id).contents.find((q) => q.comp === s.comp);
+    return c ? (c.liquid + c.gas) / Math.max(1e-9, c.made) : 0;
+  }
+
   /** Per-sac state for the HUD, audio and view. */
   meta(): SacMeta[] {
     return this.sacs.map((s) => {
       let now = 0;
       for (const c of s.contents) now += c.liquid + c.gas;
-      const f = s.def.fill, start = s.liquid0 + s.v0 * (1 - (f.gas ? 0 : f.fill)) * f.overfill;
       const rise = Number.isNaN(s.Prest) ? 0 : s.P - s.Prest;
-      return { load: s.burst ? 1 : Math.max(0, rise) / Math.max(1e-3, s.burstP), fill: s.into >= 0 ? 0 : start > 0 ? now / start : 0, burst: s.burst, open: s.out > 0, merged: s.into >= 0 };
+      return { load: s.burst ? 1 : Math.max(0, rise) / Math.max(1e-3, s.burstP), fill: s.into >= 0 ? this.share(s) : s.start > 0 ? now / s.start : 0, burst: s.burst, open: s.out > 0, merged: s.into >= 0 };
     });
   }
 

@@ -25,10 +25,6 @@ export function slider(label: string, value: number, on: (v: number) => void, ti
   return h('label', { class: 'slider', title: tip ?? '' }, h('span', null, label), input, out);
 }
 
-export function color(label: string, value: string, on: (v: string) => void): HTMLElement {
-  return h('label', { class: 'color' }, h('input', { type: 'color', value, 'aria-label': label, oninput: (e: Event) => on((e.target as HTMLInputElement).value) }), h('span', null, label));
-}
-
 export function select(opts: [string, string][], value: string, on: (v: string) => void): HTMLSelectElement {
   const s = h('select', { onchange: (e: Event) => on((e.target as HTMLSelectElement).value) }, ...opts.map(([v, l]) => h('option', { value: v, selected: v === value }, l)));
   s.value = value;

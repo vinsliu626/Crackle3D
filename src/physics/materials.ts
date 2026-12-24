@@ -247,6 +247,33 @@ export function resolveCore(type: FillerType, sliders: FillerSliders, blend: rea
   };
 }
 
+/**
+ * A core that is not fully cured yet (`c` 0..1): the network is still loose, so it is softer, creeps and keeps dents,
+ * sticks more and tears more easily.
+ */
+export function cured(f: ResolvedFiller, c = 1): ResolvedFiller {
+  const k = 1 - Math.min(1, Math.max(0, c));
+  if (k <= 0) return f;
+  return {
+    ...f, mu: f.mu * (1 - 0.72 * k), lambda: f.lambda * (1 - 0.72 * k), creep: f.creep * (1 + 3 * k), relax: f.relax + (0.92 - f.relax) * 0.7 * k,
+    recover: f.recover * (1 - 0.6 * k), plastic: Math.min(1, f.plastic + 0.45 * k), yieldStrain: f.yieldStrain * (1 - 0.6 * k), damping: f.damping * (1 + 0.8 * k),
+    stick: Math.min(1, f.stick + 0.55 * k), tensile: f.tensile * (1 - 0.65 * k), clearcoat: Math.min(1, f.clearcoat + 0.6 * k), roughness: f.roughness * (1 - 0.5 * k),
+  };
+}
+
+/** World thickness of a coat from its slider. */
+export const shellThickness = (slider: number) => 0.016 + 0.05 * slider;
+
+/**
+ * Strain in a coat of `r` times its material's usual thickness against the usual one, for the same load. Stretch: the
+ * coat's section (t) shares the pull with the soft core. Bending: a moment M strains a plate by M / (E t^2), again
+ * shared with the core. So thick coats need a harder press. The tet mesh is far coarser than the coat and cannot
+ * show this by itself: it bends the same whatever lies on it, which would make thick coats (more strain at the
+ * surface for the same curvature) crack first.
+ */
+export const membraneShare = (r: number) => 2 / (1 + r);
+export const plateShare = (r: number) => 2 / (1 + r * r);
+
 export function resolveShell(type: ShellType, s: ShellSliders): ResolvedShell {
   const base = SHELLS[type] ?? SHELLS.sugar;
   const hard = clamp01(s.hardness), thick = clamp01(s.thickness), brittle = clamp01(s.brittle), tough = clamp01(s.tough), adh = clamp01(s.adhesion);
@@ -258,7 +285,7 @@ export function resolveShell(type: ShellType, s: ShellSliders): ResolvedShell {
   const roughness = rough === 0.5 && gloss === 0.5 ? base.roughness : Math.min(1, Math.max(0.02, base.roughness + (rough - 0.5) * 0.9 - (gloss - 0.5) * 0.6));
   return {
     type, base,
-    thickness: 0.016 + 0.05 * thick,
+    thickness: shellThickness(thick),
     E: base.E * Math.pow(2.4, lerp(-1.2, 1.2, hard)) * soft,
     critStrain: SHELL_STRAIN_CALIBRATION * base.strain * lerp(0.65, 1.7, tough) * lerp(1.3, 0.75, brittle) * lerp(1.15, 0.85, hard) * pow2(str, 1.4) * stretchy,
     compression: base.compression,

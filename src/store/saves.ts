@@ -2,8 +2,12 @@
 // Falls back to an in-memory store when IndexedDB is unavailable (some private modes).
 import { Recipe, sanitizeRecipe, cloneRecipe, newId } from '../game/recipe';
 import { MOLD_IDS } from '../geometry/molds';
+import { toyKey } from '../game/diy';
+import type { Frozen } from '../physics/freeze';
 
-export interface SavedToy { id: string; recipe: Recipe; thumb: string; updated: number }
+/** The toy put away half broken: how it looked, when, and how much of it is broken. The state itself is kept apart. */
+export interface Broken { thumb: string; at: number; cracks: number; bytes: number }
+export interface SavedToy { id: string; recipe: Recipe; thumb: string; updated: number; broken?: Broken }
 
 const DB = 'crackle3d', VER = 1;
 let dbp: Promise<IDBDatabase | null> | null = null;
@@ -34,9 +38,16 @@ function tx<T>(store: string, mode: IDBTransactionMode, fn: (s: IDBObjectStore) 
     if (!db) { reject(new Error('no-idb')); return; }
     const t = db.transaction(store, mode);
     const r = fn(t.objectStore(store));
-    r.onsuccess = () => resolve(r.result);
+    // A write counts once it is on the disk: running out of room shows only when the transaction ends.
+    if (mode === 'readwrite') t.oncomplete = () => resolve(r.result); else r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
+    t.onabort = () => reject(t.error ?? new Error('aborted'));
   }));
+}
+/** Writes to the database; without one (some private modes) to memory. Fails when there is no room. */
+async function write(store: 'toys' | 'meta', key: string, value: unknown): Promise<void> {
+  if (await open()) await tx(store, 'readwrite', (s) => (store === 'toys' ? s.put(value) : s.put(value, key)));
+  else (memory[store] as Map<string, unknown>).set(key, value);
 }
 
 export async function listToys(): Promise<SavedToy[]> {
@@ -46,15 +57,48 @@ export async function listToys(): Promise<SavedToy[]> {
   return all.map((t) => ({ ...t, recipe: sanitizeRecipe(t.recipe, MOLD_IDS) })).sort((a, b) => b.updated - a.updated);
 }
 
+async function getToy(id: string): Promise<SavedToy | undefined> {
+  try { return await tx<SavedToy | undefined>('toys', 'readonly', (s) => s.get(id) as IDBRequest<SavedToy | undefined>); } catch { return memory.toys.get(id); }
+}
+const putToy = (rec: SavedToy) => write('toys', rec.id, rec);
+/** What makes two recipes the same toy to go on with: also where things are stuck on it. */
+const same = (a: Recipe, b: Recipe) => toyKey(a) === toyKey(b) && JSON.stringify(a.decor.placed) === JSON.stringify(b.decor.placed);
+
 export async function saveToy(recipe: Recipe, thumb = ''): Promise<SavedToy> {
-  const r = sanitizeRecipe(cloneRecipe(recipe), MOLD_IDS);
+  const r = sanitizeRecipe(cloneRecipe(recipe), MOLD_IDS), old = await getToy(r.id);
   r.updated = Date.now();
   const rec: SavedToy = { id: r.id, recipe: r, thumb, updated: r.updated };
-  try { await tx('toys', 'readwrite', (s) => s.put(rec)); } catch { memory.toys.set(rec.id, rec); }
+  // The half broken one stays as long as it is still the same toy.
+  if (old?.broken) { if (same(sanitizeRecipe(old.recipe, MOLD_IDS), r)) rec.broken = old.broken; else await deleteMeta(stateKey(r.id)); }
+  await putToy(rec);
   return rec;
 }
 
+const stateKey = (id: string) => 'state:' + id;
+interface Packed extends Omit<Frozen, 'data'> { data: ArrayBuffer; gz: boolean }
+async function pipe(data: ArrayBuffer, t: GenericTransformStream): Promise<ArrayBuffer> { return new Response(new Blob([data]).stream().pipeThrough(t as ReadableWritablePair<Uint8Array, BufferSource>)).arrayBuffer(); }
+
+/** Puts the toy away as it is now, next to its recipe. Throws if there is no room for it. */
+export async function saveBroken(recipe: Recipe, state: Frozen, look: { thumb: string; cracks: number; whole: string }): Promise<SavedToy> {
+  const gz = typeof CompressionStream !== 'undefined', data = gz ? await pipe(state.data, new CompressionStream('gzip')) : state.data;
+  const old = await getToy(recipe.id), rec = await saveToy(recipe, old?.thumb || look.whole);
+  const packed: Packed = { v: state.v, key: state.key, nodes: state.nodes, buffers: state.buffers, data, gz };
+  await write('meta', stateKey(rec.id), packed);
+  rec.broken = { thumb: look.thumb, at: Date.now(), cracks: look.cracks, bytes: data.byteLength };
+  await putToy(rec);
+  return rec;
+}
+export async function loadBroken(id: string): Promise<Frozen | null> {
+  const p = await getMeta<Packed>(stateKey(id));
+  if (!p) return null;
+  try { return { v: p.v, key: p.key, nodes: p.nodes, buffers: p.buffers, data: p.gz ? await pipe(p.data, new DecompressionStream('gzip')) : p.data }; } catch { return null; }
+}
+async function deleteMeta(key: string): Promise<void> {
+  try { await tx('meta', 'readwrite', (s) => s.delete(key)); } catch { memory.meta.delete(key); }
+}
+
 export async function deleteToy(id: string): Promise<void> {
+  await deleteMeta(stateKey(id));
   try { await tx('toys', 'readwrite', (s) => s.delete(id)); } catch { memory.toys.delete(id); }
 }
 

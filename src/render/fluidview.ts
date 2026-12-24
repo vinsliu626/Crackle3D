@@ -306,13 +306,15 @@ class SacMesh {
     this.update();
   }
   private special = false;
+  private topoNow = 0;
 
   update(): void {
     const w = this.w, meta = w.sacs[this.id], fill = meta ? meta.fill : 1;
     // A merged sac's tets keep their own colour until its fluid is gone, so the shape is redrawn from the tet map.
     let count = 0;
     for (let t = 0; t < w.comp.length; t++) if (w.comp[t] === this.id) count++;
-    if (count !== this.tetsNow) { this.tetsNow = count; this.rebuild(); }
+    // (So does a cut: it splits the mesh the sac is made of.)
+    if (count !== this.tetsNow || w.topoVersion !== this.topoNow) { this.tetsNow = count; this.topoNow = w.topoVersion; this.rebuild(); }
     const empty = meta?.burst === true && fill < 0.02;
     this.mesh.visible = !!this.surf && !empty;
     if (this.mesh.visible) {

@@ -28,7 +28,7 @@ function getWorker(): Worker | null {
 
 /** Loads (builds once, then caches) the asset for a request, a recipe, or a plain preset mold id. */
 export function loadAsset(what: AssetReq | Recipe | string): Promise<BodyAsset> {
-  const q: AssetReq = typeof what === 'string' ? { spec: { mold: what, edit: { sx: 1, sy: 1, sz: 1, round: 0, depth: 0.5, parts: [], bumps: [], outline: [], sym: true, fill: 1 } }, layers: [2], fine: false }
+  const q: AssetReq = typeof what === 'string' ? { spec: { mold: what, edit: { sx: 1, sy: 1, sz: 1, round: 0, depth: 0.5, parts: [], bumps: [], cuts: [], outline: [], sym: true, fill: 1 } }, layers: [2], fine: false }
     : 'spec' in what ? what : assetRequest(what);
   const key = assetKey(q);
   let p = cache.get(key);
